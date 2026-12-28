@@ -1,10 +1,10 @@
 id = "lfuelling.ansible"
 name = "Ansible"
-version = "1.0.0"
+version = "1.0.1"
 description = "Unofficial Ansible support: cross-file variables, Jinja2 highlighting, Vault, ansible-lint, module docs and project structure. Not affiliated with Red Hat, Ansible, or OpenIDEA."
 authors = ["lfuelling"]
 license = "MIT"
-change-notes = "1.0.0: Initial release with cross-file variables and Find Usages, go-to-definition for files, handlers, roles and inventory hosts, Jinja2 highlighting including bare Ansible expressions, module docs and validation, Vault management, ansible-lint, project structure detection, search and Run Anything integration."
+change-notes = "1.0.1: Only resolve module documentation from confirmed task module references, keeping YAML values and comments out of automatic documentation lookups."
 categories = ["languages", "linters", "tools"]
 engines = { openidea = "^1.21" }
 wasm = "dist/plugin.wasm"

@@ -2138,20 +2138,43 @@ impl HoverProvider for AnsiblePlugin {
                     &builtins
                 }
             };
-            let module_candidate = if let Some(module) = registry.find(&word) {
-                Some(module.fqcn.clone())
-            } else if is_module_fqcn(&word)
-                || self
+            let task_module_calls = if matches!(
+                yaml_scan::file_kind(&doc.path),
+                yaml_scan::FileKind::Playbook
+            ) {
+                let installed = self.installed_modules.as_ref();
+                nav::module_call_keys_with(&doc.text, |name| {
+                    registry.find(name).is_some()
+                        || is_module_fqcn(name)
+                        || installed
+                            .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
+                })
+            } else {
+                Vec::new()
+            };
+            let module_key = task_module_calls.iter().find(|key| {
+                key.key.eq_ignore_ascii_case(&word) && key.key_start <= start && end <= key.key_end
+            });
+            let module_candidate = module_key.and_then(|_| {
+                if let Some(module) = registry.find(&word) {
+                    Some(module.fqcn.clone())
+                } else if self
                     .installed_modules
                     .as_ref()
                     .is_some_and(|installed| installed.contains(&word.to_ascii_lowercase()))
-            {
-                Some(word.clone())
-            } else {
-                None
-            };
+                {
+                    Some(word.clone())
+                } else {
+                    None
+                }
+            });
             let enclosing = enclosing_module(&doc.text, offset, registry);
-            let param_candidate = enclosing.as_ref().map(|(module, _, _)| module.fqcn.clone());
+            let param_candidate = enclosing.as_ref().and_then(|(module, _, module_line)| {
+                (is_key_range(&doc.text, start, end)
+                    && module.param(&word).is_some()
+                    && task_module_calls.iter().any(|key| key.line == *module_line))
+                .then(|| module.fqcn.clone())
+            });
             (module_candidate, param_candidate, enclosing.is_some())
         };
         if let Some(candidate) = module_candidate
@@ -2926,6 +2949,71 @@ mod tests {
         let doc = editor("- copy:\n    dest: /tmp/x\n");
         let hover = HoverProvider::hover(&mut plugin, &doc, Position::new(0, 4)).unwrap();
         assert!(hover.markdown.contains("Copy files"));
+    }
+
+    #[test]
+    fn hover_never_fetches_module_docs_for_yaml_values_or_comments() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "net:docs.ansible.com",
+        ]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.on_fetch(|request| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: format!("<html><title>{} module</title></html>", request.url).into_bytes(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        let value = editor("db_password: \"alpha.bravo.charlie\"\n");
+        let _ = HoverProvider::hover(&mut plugin, &value, Position::new(0, 16));
+        let comment = editor("# alpha.bravo.charlie\n");
+        let _ = HoverProvider::hover(&mut plugin, &comment, Position::new(0, 4));
+        let nested = editor(
+            "- copy:\n    content: \"alpha.bravo.charlie\"\n    # dest alpha.bravo.charlie\n",
+        );
+        let _ = HoverProvider::hover(&mut plugin, &nested, Position::new(1, 16));
+        let _ = HoverProvider::hover(&mut plugin, &nested, Position::new(2, 7));
+        let _ = HoverProvider::hover(&mut plugin, &nested, Position::new(2, 13));
+        let known = editor("note: copy\n# copy\n");
+        let _ = HoverProvider::hover(&mut plugin, &known, Position::new(0, 7));
+        let _ = HoverProvider::hover(&mut plugin, &known, Position::new(1, 3));
+        let unknown_task = editor("- alpha.bravo.charlie:\n    state: present\n");
+        let _ = HoverProvider::hover(&mut plugin, &unknown_task, Position::new(0, 4));
+        assert!(mock.requests().is_empty());
+        assert!(mock.process_runs().is_empty());
+    }
+
+    #[test]
+    fn confirmed_task_module_hover_fetches_current_online_docs() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "net:docs.ansible.com",
+        ]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.on_fetch(|request| {
+            assert_eq!(
+                request.url,
+                "https://docs.ansible.com/ansible/latest/collections/ansible/builtin/copy_module.html"
+            );
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: r#"<html><head><title>ansible.builtin.copy module – Copy files to remote locations — Ansible Community Documentation</title></head><body><section id="synopsis"><p>Copies files.</p></section></body></html>"#
+                    .as_bytes()
+                    .to_vec(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- copy:\n    dest: /tmp/x\n");
+        let hover = HoverProvider::hover(&mut plugin, &doc, Position::new(0, 4)).unwrap();
+        assert!(hover.markdown.contains("Copy files to remote locations"));
+        assert_eq!(mock.requests().len(), 1);
     }
 
     #[test]

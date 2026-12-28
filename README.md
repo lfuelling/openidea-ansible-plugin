@@ -15,7 +15,7 @@ Unofficial Ansible support for [OpenIDEA](https://openidea.ai): cross-file varia
 
 - **Plugin id:** `lfuelling.ansible`
 - **Publisher:** `lfuelling`
-- **Version:** 1.0.0
+- **Version:** 1.0.1
 - **Minimum OpenIDEA API:** 1.21 (`engines.openidea = "^1.21"`)
 
 ## Requirements

@@ -947,6 +947,17 @@ pub fn find_role<'a>(structure: &'a Structure, name: &str) -> Option<&'a crate::
 
 /// Keys that look like module invocations in task position.
 pub fn module_call_keys(text: &str, registry: &ModuleRegistry) -> Vec<yaml_scan::KeyLine> {
+    module_call_keys_with(text, |key| {
+        registry.find(key).is_some() || crate::is_module_fqcn(key)
+    })
+}
+
+/// Keys that look like module invocations in task position, using `is_module_name`
+/// to decide whether a key names a module.
+pub fn module_call_keys_with(
+    text: &str,
+    is_module_name: impl Fn(&str) -> bool,
+) -> Vec<yaml_scan::KeyLine> {
     let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
     let mut stack: Vec<(usize, bool, &str)> = Vec::new();
@@ -977,9 +988,7 @@ pub fn module_call_keys(text: &str, registry: &ModuleRegistry) -> Vec<yaml_scan:
                         | "defaults"
                 )
             });
-        let is_module = !inside_module
-            && !in_data_mapping
-            && (registry.find(&key.key).is_some() || crate::is_module_fqcn(&key.key));
+        let is_module = !inside_module && !in_data_mapping && is_module_name(&key.key);
         if is_module {
             out.push(key.clone());
         }
