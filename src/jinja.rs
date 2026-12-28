@@ -1,0 +1,576 @@
+//! Jinja2 scanning: delimiters, variable references and local definitions.
+//!
+//! The scanner is deliberately forgiving: templates in an editor are often
+//! incomplete, so an unterminated block ends at the end of its line.
+
+use crate::util::{is_ident, is_ident_start};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    Expression,
+    Statement,
+    Comment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    /// Where the inner text begins/ends (after `{{` and before `}}`).
+    pub content_start: usize,
+    pub content_end: usize,
+    pub kind: SpanKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JinjaInfo {
+    pub refs: Vec<Name>,
+    pub defs: Vec<Name>,
+}
+
+/// All Jinja blocks in `text`.
+pub fn spans(text: &str) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let (kind, close) = match (bytes[i], bytes[i + 1]) {
+            (b'{', b'{') => (SpanKind::Expression, "}}"),
+            (b'{', b'%') => (SpanKind::Statement, "%}"),
+            (b'{', b'#') => (SpanKind::Comment, "#}"),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let content_start = i + 2;
+        let rest = &text[content_start..];
+        let (content_end, end) = match rest.find(close) {
+            Some(pos) => (content_start + pos, content_start + pos + 2),
+            None => {
+                let line_end = text[content_start..]
+                    .find('\n')
+                    .map(|p| content_start + p)
+                    .unwrap_or(text.len());
+                (line_end, line_end)
+            }
+        };
+        out.push(Span {
+            start: i,
+            end,
+            content_start,
+            content_end,
+            kind,
+        });
+        i = end.max(i + 2);
+    }
+    out
+}
+
+/// Ranges outside every Jinja block (non-empty once trimmed).
+pub fn outside(text: &str, spans: &[Span]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for span in spans {
+        if span.start > cursor {
+            push_trimmed(text, cursor, span.start, &mut out);
+        }
+        cursor = cursor.max(span.end);
+    }
+    if cursor < text.len() {
+        push_trimmed(text, cursor, text.len(), &mut out);
+    }
+    out
+}
+
+fn push_trimmed(text: &str, start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let slice = &text[start..end];
+    let lead = slice.len() - slice.trim_start().len();
+    let trail = slice.len() - slice.trim_end().len();
+    if start + lead < end.saturating_sub(trail) {
+        out.push((start + lead, end - trail));
+    }
+}
+
+const KEYWORDS: &[&str] = &[
+    "and",
+    "as",
+    "block",
+    "call",
+    "context",
+    "do",
+    "elif",
+    "else",
+    "endblock",
+    "endcall",
+    "endfilter",
+    "endfor",
+    "endif",
+    "endmacro",
+    "endraw",
+    "endset",
+    "endwith",
+    "extends",
+    "false",
+    "filter",
+    "for",
+    "from",
+    "if",
+    "ignore",
+    "import",
+    "in",
+    "include",
+    "is",
+    "macro",
+    "none",
+    "not",
+    "or",
+    "pluralize",
+    "raw",
+    "recursive",
+    "scoped",
+    "set",
+    "trans",
+    "true",
+    "with",
+    "without",
+    "defined",
+    "undefined",
+    "mapping",
+    "sequence",
+    "string",
+    "number",
+    "boolean",
+    "iterable",
+    "integer",
+    "float",
+    "sameas",
+    "escaped",
+    "lower",
+    "upper",
+    "even",
+    "odd",
+    "divisibleby",
+    "truthy",
+    "falsy",
+    "success",
+    "failure",
+    "changed",
+    "skipped",
+    "unreachable",
+    "reachable",
+    "version",
+    "version_compare",
+    "contains",
+    "subset",
+    "superset",
+    "startswith",
+    "endswith",
+    "regex",
+    "match",
+    "search",
+];
+
+fn is_keyword(word: &str) -> bool {
+    KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word))
+}
+
+/// References and local definitions inside all blocks.
+pub fn analyze(text: &str) -> JinjaInfo {
+    let mut info = JinjaInfo::default();
+    for span in spans(text) {
+        if span.kind == SpanKind::Comment {
+            continue;
+        }
+        analyze_block(text, span, &mut info);
+    }
+    info
+}
+
+fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
+    let content = &text[span.content_start..span.content_end];
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    // Statement words seen so far, used for `set x =`, `for x in`, `with x =`.
+    let mut words: Vec<String> = Vec::new();
+    let mut expect_def = false;
+    let mut in_for = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev = Some('s');
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let word = &content[start..i];
+            let after_dot = prev == Some('.');
+            let after_pipe = prev == Some('|');
+            let is_number = word.as_bytes()[0].is_ascii_digit();
+            let is_def = expect_def
+                || (in_for && words.iter().any(|w| w == "for") && !words.iter().any(|w| w == "in"));
+            if is_def && !is_keyword(word) {
+                info.defs.push(Name {
+                    name: word.to_string(),
+                    start: span.content_start + start,
+                    end: span.content_start + i,
+                });
+            } else if !after_dot && !after_pipe && !is_keyword(word) && !is_number {
+                info.refs.push(Name {
+                    name: word.to_string(),
+                    start: span.content_start + start,
+                    end: span.content_start + i,
+                });
+            }
+            if span.kind == SpanKind::Statement {
+                if word == "for" {
+                    in_for = true;
+                    expect_def = true;
+                } else if word == "in" {
+                    expect_def = false;
+                } else if word == "set" || word == "with" {
+                    expect_def = true;
+                } else if expect_def {
+                    expect_def = false;
+                }
+                words.push(word.to_string());
+            }
+            prev = Some('w');
+            continue;
+        }
+        if b == b'=' && span.kind == SpanKind::Statement {
+            expect_def = false;
+        }
+        prev = Some(b as char);
+        i += 1;
+    }
+}
+
+/// Analyze a range as one Jinja expression/statement without delimiters.
+pub fn analyze_range(text: &str, start: usize, end: usize, kind: SpanKind) -> JinjaInfo {
+    let span = Span {
+        start,
+        end,
+        content_start: start,
+        content_end: end,
+        kind,
+    };
+    let mut info = JinjaInfo::default();
+    analyze_block(text, span, &mut info);
+    info
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenClass {
+    Keyword,
+    Operator,
+    String,
+    Number,
+    Comment,
+    Filter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JinjaToken {
+    pub start: usize,
+    pub end: usize,
+    pub class: TokenClass,
+}
+
+fn tokenize_expr(text: &str, start: usize, end: usize, _kind: SpanKind, out: &mut Vec<JinjaToken>) {
+    let bytes = text.as_bytes();
+    let mut i = start.min(bytes.len());
+    let end = end.min(bytes.len());
+    let mut after_pipe = false;
+    let mut after_is = false;
+    while i < end {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            out.push(JinjaToken {
+                start: i,
+                end,
+                class: TokenClass::Comment,
+            });
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            let s = i;
+            let quote = b;
+            i += 1;
+            while i < end {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(end);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(JinjaToken {
+                start: s,
+                end: i,
+                class: TokenClass::String,
+            });
+            after_pipe = false;
+            after_is = false;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let s = i;
+            i += 1;
+            while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(JinjaToken {
+                start: s,
+                end: i,
+                class: TokenClass::Number,
+            });
+            after_pipe = false;
+            after_is = false;
+            continue;
+        }
+        if is_ident_start(b) {
+            let s = i;
+            i += 1;
+            while i < end && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let word = &text[s..i];
+            if word.eq_ignore_ascii_case("is") {
+                out.push(JinjaToken {
+                    start: s,
+                    end: i,
+                    class: TokenClass::Keyword,
+                });
+                after_is = true;
+                after_pipe = false;
+            } else if after_is && word.eq_ignore_ascii_case("not") {
+                out.push(JinjaToken {
+                    start: s,
+                    end: i,
+                    class: TokenClass::Keyword,
+                });
+            } else if after_pipe || after_is {
+                out.push(JinjaToken {
+                    start: s,
+                    end: i,
+                    class: TokenClass::Filter,
+                });
+                after_pipe = false;
+                after_is = false;
+            } else if is_keyword(word) {
+                out.push(JinjaToken {
+                    start: s,
+                    end: i,
+                    class: TokenClass::Keyword,
+                });
+                after_pipe = false;
+                after_is = false;
+            } else {
+                after_pipe = false;
+                after_is = false;
+            }
+            continue;
+        }
+        let s = i;
+        let two = if i + 1 < end {
+            Some((bytes[i], bytes[i + 1]))
+        } else {
+            None
+        };
+        if matches!(
+            two,
+            Some((b'=', b'='))
+                | Some((b'!', b'='))
+                | Some((b'<', b'='))
+                | Some((b'>', b'='))
+                | Some((b'*', b'*'))
+                | Some((b'/', b'/'))
+                | Some((b'|', b'|'))
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        let ch = bytes[s];
+        if ch == b'|' {
+            after_pipe = true;
+        } else if ch != b'.' {
+            after_pipe = false;
+        }
+        if ch != b'(' && ch != b'.' {
+            after_is = false;
+        }
+        out.push(JinjaToken {
+            start: s,
+            end: i,
+            class: TokenClass::Operator,
+        });
+    }
+}
+
+pub fn block_tokens(text: &str, span: Span) -> Vec<JinjaToken> {
+    let mut out = Vec::new();
+    if span.kind == SpanKind::Comment {
+        if span.end > span.start {
+            out.push(JinjaToken {
+                start: span.start,
+                end: span.end,
+                class: TokenClass::Comment,
+            });
+        }
+        return out;
+    }
+    if span.end >= span.start + 2 {
+        out.push(JinjaToken {
+            start: span.start,
+            end: span.start + 2,
+            class: TokenClass::Operator,
+        });
+    }
+    tokenize_expr(
+        text,
+        span.content_start,
+        span.content_end,
+        span.kind,
+        &mut out,
+    );
+    if span.end >= span.content_end + 2 {
+        out.push(JinjaToken {
+            start: span.content_end,
+            end: span.content_end + 2,
+            class: TokenClass::Operator,
+        });
+    }
+    out
+}
+
+pub fn expression_tokens(text: &str, start: usize, end: usize) -> Vec<JinjaToken> {
+    let mut out = Vec::new();
+    tokenize_expr(text, start, end, SpanKind::Expression, &mut out);
+    out
+}
+
+/// The identifier at `offset` if it lies in a reference, plus the reference.
+pub fn ref_at(text: &str, offset: usize) -> Option<Name> {
+    analyze(text)
+        .refs
+        .into_iter()
+        .find(|r| r.start <= offset && offset <= r.end)
+}
+
+/// The identifier at `offset` if it lies in a local definition.
+pub fn def_at(text: &str, offset: usize) -> Option<Name> {
+    analyze(text)
+        .defs
+        .into_iter()
+        .find(|r| r.start <= offset && offset <= r.end)
+}
+
+/// Whether the text at `offset` is inside a Jinja block.
+pub fn in_block(text: &str, offset: usize) -> bool {
+    spans(text)
+        .iter()
+        .any(|s| s.start <= offset && offset <= s.end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_blocks_and_inner_ranges() {
+        let text = "a {{ x }} b {% if y %}c{% endif %} {# z #}";
+        let spans = spans(text);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(&text[spans[0].content_start..spans[0].content_end], " x ");
+        assert_eq!(spans[0].kind, SpanKind::Expression);
+    }
+
+    #[test]
+    fn references_skip_filters_attributes_and_strings() {
+        let info = analyze("{{ foo.bar | default('x') }}");
+        let names: Vec<_> = info.refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["foo"]);
+    }
+
+    #[test]
+    fn for_loop_defines_the_item() {
+        let info = analyze("{% for item in items if item.enabled %}");
+        let refs: Vec<_> = info.refs.iter().map(|r| r.name.as_str()).collect();
+        let defs: Vec<_> = info.defs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(defs, vec!["item"]);
+        assert_eq!(refs, vec!["items", "item"]);
+    }
+
+    #[test]
+    fn set_defines_the_left_hand_side() {
+        let info = analyze("{% set answer = value * 2 %}");
+        assert_eq!(
+            info.defs
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["answer"]
+        );
+        assert_eq!(
+            info.refs
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["value"]
+        );
+    }
+
+    #[test]
+    fn unterminated_block_stops_at_the_line_end() {
+        let spans = spans("a {{ b\nc");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].end, 6);
+    }
+
+    #[test]
+    fn outside_excludes_blocks() {
+        let text = "one {{ x }} two";
+        let ranges = outside(text, &spans(text));
+        assert_eq!(ranges, vec![(0, 3), (12, 15)]);
+    }
+}

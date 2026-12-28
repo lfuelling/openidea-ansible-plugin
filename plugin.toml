@@ -1,0 +1,151 @@
+id = "lfuelling.ansible"
+name = "Ansible"
+version = "1.0.0"
+description = "Unofficial Ansible support: cross-file variables, Jinja2 highlighting, Vault, ansible-lint, module docs and project structure. Not affiliated with Red Hat, Ansible, or OpenIDEA."
+authors = ["lfuelling"]
+license = "MIT"
+change-notes = "1.0.0: Initial release with cross-file variables and Find Usages, go-to-definition for files, handlers, roles and inventory hosts, Jinja2 highlighting including bare Ansible expressions, module docs and validation, Vault management, ansible-lint, project structure detection, search and Run Anything integration."
+categories = ["languages", "linters", "tools"]
+engines = { openidea = "^1.21" }
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-language:yaml",
+  "on-language:jinja",
+  "on-language:ini",
+  "on-language:json",
+  "on-language:ansible-inventory",
+  "on-language:ansible-vault",
+  "on-command:ansible.lint",
+  "on-command:ansible.structure",
+  "on-command:ansible.vault.encrypt",
+  "on-command:ansible.vault.decrypt",
+  "on-command:ansible.vault.edit",
+  "on-command:ansible.vault.view",
+  "on-command:ansible.module-doc",
+  "on-command:ansible.refresh-index",
+  "on-command:ansible.run-playbook",
+  "on-command:ansible.inventory",
+  "on-command:ansible.open-path",
+]
+
+[capabilities]
+required = ["project.read", "editor.read"]
+optional = [
+  "project.write",
+  "process:ansible-lint",
+  "process:ansible-doc",
+  "process:ansible-playbook",
+  "process:ansible-inventory",
+  "net:docs.ansible.com",
+]
+
+[[contributes.languages]]
+path = "languages/ansible-inventory.toml"
+
+[[contributes.languages]]
+path = "languages/ansible-vault.toml"
+
+[[contributes.providers]]
+kinds = [
+  "completion",
+  "definition",
+  "document-links",
+  "document-highlights",
+  "folding",
+  "document-symbols",
+  "injections",
+  "diagnostics",
+  "hover",
+  "semantic-tokens",
+  "syntax-decorations",
+]
+languages = ["yaml", "jinja", "ini", "json", "ansible-inventory", "ansible-vault"]
+
+[[contributes.documentIndexers]]
+extensions = ["yml", "yaml", "json", "ini", "j2", "jinja", "jinja2"]
+
+[[contributes.dialogs]]
+id = "vault-password"
+title = "Ansible Vault Password"
+web = "web/vault-password.html"
+width = 420
+height = 220
+popup = true
+
+[[contributes.commands]]
+id = "ansible.lint"
+title = "Run ansible-lint"
+category = "Ansible"
+
+[[contributes.commands]]
+id = "ansible.structure"
+title = "Show Ansible Project Structure"
+category = "Ansible"
+
+[[contributes.commands]]
+id = "ansible.vault.encrypt"
+title = "Encrypt with Ansible Vault"
+category = "Ansible Vault"
+
+[[contributes.commands]]
+id = "ansible.vault.decrypt"
+title = "Decrypt Ansible Vault File"
+category = "Ansible Vault"
+
+[[contributes.commands]]
+id = "ansible.vault.edit"
+title = "Edit Ansible Vault File"
+category = "Ansible Vault"
+
+[[contributes.commands]]
+id = "ansible.vault.view"
+title = "View Decrypted Ansible Vault"
+category = "Ansible Vault"
+
+[[contributes.commands]]
+id = "ansible.module-doc"
+title = "Show Ansible Module Documentation"
+category = "Ansible"
+
+[[contributes.commands]]
+id = "ansible.refresh-index"
+title = "Rebuild Ansible Variable Index"
+category = "Ansible"
+
+[[contributes.commands]]
+id = "ansible.run-playbook"
+title = "Run ansible-playbook"
+category = "Ansible"
+
+[[contributes.commands]]
+id = "ansible.inventory"
+title = "Show Ansible Inventory Graph"
+category = "Ansible"
+
+[[contributes.commands]]
+id = "ansible.open-path"
+title = "Open Ansible File"
+category = "Ansible"
+
+[[contributes.searchCategories]]
+id = "ansible-modules"
+title = "Ansible Modules"
+
+[[contributes.searchCategories]]
+id = "ansible-variables"
+title = "Ansible Variables"
+
+[[contributes.searchCategories]]
+id = "ansible-roles"
+title = "Ansible Roles"
+
+[[contributes.searchCategories]]
+id = "ansible-commands"
+title = "Ansible Commands"
+
+[[contributes.runAnything]]
+prefix = "ansible"
+title = "Ansible"
+
+[contributes.settings]
+schema = "settings.schema.json"

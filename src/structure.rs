@@ -1,0 +1,392 @@
+//! Detection of the usual Ansible project layout.
+
+use openidea_plugin::Error;
+use openidea_plugin::host::Project;
+
+use crate::util::display_path;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Role {
+    pub name: String,
+    pub path: String,
+    pub defaults: Vec<String>,
+    pub vars: Vec<String>,
+    pub tasks: Vec<String>,
+    pub handlers: Vec<String>,
+    pub templates: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Collection {
+    pub namespace: String,
+    pub name: String,
+    pub path: String,
+}
+
+impl Collection {
+    pub fn fqcn(&self) -> String {
+        format!("{}.{}", self.namespace, self.name)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Structure {
+    pub root: String,
+    pub playbooks: Vec<String>,
+    pub yaml_files: Vec<String>,
+    pub roles: Vec<Role>,
+    pub group_vars: Vec<String>,
+    pub host_vars: Vec<String>,
+    pub inventories: Vec<String>,
+    pub collections: Vec<Collection>,
+    pub templates: Vec<String>,
+    pub requirements: Vec<String>,
+    pub molecule: Vec<String>,
+    /// Python module files with the FQCN prefix they belong to
+    /// (`acme.tools` for a collection, `None` for a local `library/`).
+    pub module_sources: Vec<(String, Option<String>)>,
+}
+
+fn push_unique(vec: &mut Vec<String>, path: String) {
+    if !vec.contains(&path) {
+        vec.push(path);
+    }
+}
+
+fn push_module(structure: &mut Structure, path: String, base: Option<String>) {
+    if !structure.module_sources.iter().any(|(p, _)| *p == path) {
+        structure.module_sources.push((path, base));
+    }
+}
+
+/// The collection root above `.../plugins/modules/...`, if the path has one.
+fn collection_root(path: &str) -> Option<&str> {
+    path.find("/plugins/modules/").map(|pos| &path[..pos])
+}
+
+/// Derives `namespace.name` for a collection root, reading `galaxy.yml` when
+/// the directory is not inside `ansible_collections/<namespace>/<name>`.
+fn collection_identity(project: &Project, root: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = root.split('/').filter(|p| !p.is_empty()).collect();
+    if let Some(pos) = parts.iter().position(|p| *p == "ansible_collections") {
+        if let (Some(namespace), Some(name)) = (parts.get(pos + 1), parts.get(pos + 2)) {
+            return Some(((*namespace).to_string(), (*name).to_string()));
+        }
+    }
+    for file in ["galaxy.yml", "galaxy.yaml"] {
+        let path = format!("{}/{}", root.trim_end_matches('/'), file);
+        if let Ok(text) = project.read_file(&path) {
+            let mut namespace = None;
+            let mut name = None;
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(value) = line.strip_prefix("namespace:") {
+                    namespace = Some(value.trim().trim_matches(['\'', '"']).to_string());
+                } else if let Some(value) = line.strip_prefix("name:") {
+                    name = Some(value.trim().trim_matches(['\'', '"']).to_string());
+                }
+            }
+            if let (Some(namespace), Some(name)) = (namespace, name) {
+                return Some((namespace, name));
+            }
+        }
+    }
+    // Fall back to the last two directory names.
+    match parts.as_slice() {
+        [.., namespace, name] => Some(((*namespace).to_string(), (*name).to_string())),
+        _ => None,
+    }
+}
+
+fn add_collection(structure: &mut Structure, project: &Project, root: &str) -> Option<String> {
+    let (namespace, name) = collection_identity(project, root)?;
+    let fqcn = format!("{namespace}.{name}");
+    if !structure.collections.iter().any(|c| c.path == root) {
+        structure.collections.push(Collection {
+            namespace,
+            name,
+            path: root.to_string(),
+        });
+    }
+    Some(fqcn)
+}
+
+/// Whether a YAML path is variable/task data rather than a playbook.
+fn is_playbook_candidate(rel: &str) -> bool {
+    if rel.contains("group_vars/") || rel.contains("host_vars/") || rel.contains("molecule/") {
+        return false;
+    }
+    if rel.starts_with("templates/") || rel.contains("/templates/") {
+        return false;
+    }
+    if rel.contains("/roles/") || rel.starts_with("roles/") {
+        for dir in [
+            "/defaults/",
+            "/vars/",
+            "/tasks/",
+            "/handlers/",
+            "/templates/",
+            "/meta/",
+            "/files/",
+        ] {
+            if rel.contains(dir) {
+                return false;
+            }
+        }
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    !(name == "vars.yml" || name == "vars.yaml" || name.starts_with("vars."))
+}
+
+impl Structure {
+    pub fn detect(project: &Project) -> Result<Self, Error> {
+        let root = project.root()?;
+        let mut s = Structure {
+            root: root.clone(),
+            ..Structure::default()
+        };
+        let mut yaml = project.find_files("**/*.yml", 5000)?;
+        yaml.extend(project.find_files("**/*.yaml", 5000)?);
+        yaml.extend(project.find_files("**/*.json", 2000)?);
+        yaml.sort();
+        yaml.dedup();
+        for path in &yaml {
+            let rel = display_path(&root, path);
+            if rel.contains("group_vars/") {
+                push_unique(&mut s.group_vars, path.clone());
+            } else if rel.contains("host_vars/") {
+                push_unique(&mut s.host_vars, path.clone());
+            } else if rel.contains("/roles/") || rel.starts_with("roles/") {
+                if rel.contains("/defaults/")
+                    || rel.contains("/vars/")
+                    || rel.contains("/tasks/")
+                    || rel.contains("/handlers/")
+                    || rel.contains("/templates/")
+                {
+                    let parts: Vec<&str> = rel.split('/').collect();
+                    if let Some(pos) = parts.iter().position(|p| *p == "roles")
+                        && let Some(name) = parts.get(pos + 1)
+                    {
+                        let role_rel = parts[..pos + 2].join("/");
+                        let role_path = format!("{}/{}", root.trim_end_matches('/'), role_rel);
+                        let idx = s
+                            .roles
+                            .iter()
+                            .position(|r| r.path == role_path)
+                            .unwrap_or_else(|| {
+                                s.roles.push(Role {
+                                    name: (*name).to_string(),
+                                    path: role_path.clone(),
+                                    ..Role::default()
+                                });
+                                s.roles.len() - 1
+                            });
+                        let role = &mut s.roles[idx];
+                        if rel.contains("/defaults/") {
+                            push_unique(&mut role.defaults, path.clone());
+                        } else if rel.contains("/vars/") {
+                            push_unique(&mut role.vars, path.clone());
+                        } else if rel.contains("/tasks/") {
+                            push_unique(&mut role.tasks, path.clone());
+                        } else if rel.contains("/handlers/") {
+                            push_unique(&mut role.handlers, path.clone());
+                        } else {
+                            push_unique(&mut role.templates, path.clone());
+                        }
+                    }
+                }
+            } else if rel.contains("molecule/") {
+                push_unique(&mut s.molecule, path.clone());
+            }
+            if is_playbook_candidate(&rel) && (rel.ends_with(".yml") || rel.ends_with(".yaml")) {
+                push_unique(&mut s.playbooks, path.clone());
+            }
+        }
+        s.yaml_files = yaml;
+
+        // The project root itself may be a role (tasks/main.yml next to meta/main.yml).
+        let root_name = root
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("role")
+            .to_string();
+        if project
+            .exists(&format!("{}/tasks/main.yml", root.trim_end_matches('/')))
+            .unwrap_or(false)
+            || project
+                .exists(&format!("{}/tasks/main.yaml", root.trim_end_matches('/')))
+                .unwrap_or(false)
+        {
+            let mut role = Role {
+                name: root_name,
+                path: root.clone(),
+                ..Role::default()
+            };
+            for (dir, target) in [
+                ("defaults", &mut role.defaults),
+                ("vars", &mut role.vars),
+                ("tasks", &mut role.tasks),
+                ("handlers", &mut role.handlers),
+                ("templates", &mut role.templates),
+            ] {
+                for file in ["main.yml", "main.yaml"] {
+                    let path = format!("{}/{}/{}", root.trim_end_matches('/'), dir, file);
+                    if project.exists(&path).unwrap_or(false) {
+                        push_unique(target, path);
+                    }
+                }
+            }
+            if !role.tasks.is_empty() {
+                s.roles.push(role);
+            }
+        }
+
+        for pattern in [
+            "**/hosts",
+            "**/inventory",
+            "**/inventory.*",
+            "**/group_vars/**",
+            "**/host_vars/**",
+        ] {
+            if let Ok(found) = project.find_files(pattern, 2000) {
+                for path in found {
+                    let rel = display_path(&root, &path);
+                    if rel.contains("group_vars/") {
+                        push_unique(&mut s.group_vars, path);
+                    } else if rel.contains("host_vars/") {
+                        push_unique(&mut s.host_vars, path);
+                    } else {
+                        push_unique(&mut s.inventories, path);
+                    }
+                }
+            }
+        }
+        for pattern in ["**/templates/**", "**/*.j2", "**/*.jinja", "**/*.jinja2"] {
+            if let Ok(found) = project.find_files(pattern, 2000) {
+                for path in found {
+                    push_unique(&mut s.templates, path);
+                }
+            }
+        }
+        for pattern in [
+            "**/requirements.yml",
+            "**/requirements.yaml",
+            "**/galaxy.yml",
+        ] {
+            if let Ok(found) = project.find_files(pattern, 500) {
+                s.requirements.extend(found);
+            }
+        }
+
+        // Collection and local modules, for documentation and completion.
+        if let Ok(found) = project.find_files("**/plugins/modules/**/*.py", 3000) {
+            for path in found {
+                let base = collection_root(&path)
+                    .and_then(|collection| add_collection(&mut s, project, collection));
+                push_module(&mut s, path, base);
+            }
+        }
+        if let Ok(found) = project.find_files("**/library/*.py", 1000) {
+            for path in found {
+                push_module(&mut s, path, None);
+            }
+        }
+
+        s.roles.sort_by(|a, b| a.name.cmp(&b.name));
+        s.collections.sort_by(|a, b| a.fqcn().cmp(&b.fqcn()));
+        Ok(s)
+    }
+
+    /// A human-readable tree for the output panel.
+    pub fn tree(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Ansible project: {}\n", self.root));
+        if self.roles.is_empty() && self.playbooks.is_empty() && self.inventories.is_empty() {
+            out.push_str("  (no Ansible structure detected)\n");
+            return out;
+        }
+        if !self.roles.is_empty() {
+            out.push_str(&format!("roles ({})\n", self.roles.len()));
+            for role in &self.roles {
+                out.push_str(&format!("  {}/\n", role.name));
+                for (label, files) in [
+                    ("defaults", &role.defaults),
+                    ("vars", &role.vars),
+                    ("tasks", &role.tasks),
+                    ("handlers", &role.handlers),
+                    ("templates", &role.templates),
+                ] {
+                    for f in files {
+                        out.push_str(&format!("    {}: {}\n", label, display_path(&self.root, f)));
+                    }
+                }
+            }
+        }
+        if !self.collections.is_empty() {
+            out.push_str(&format!("collections ({})\n", self.collections.len()));
+            for collection in &self.collections {
+                out.push_str(&format!(
+                    "  {} ({})\n",
+                    collection.fqcn(),
+                    display_path(&self.root, &collection.path)
+                ));
+            }
+        }
+        for (label, files) in [
+            ("group_vars", &self.group_vars),
+            ("host_vars", &self.host_vars),
+            ("inventories", &self.inventories),
+            ("playbooks", &self.playbooks),
+            ("templates", &self.templates),
+            ("requirements", &self.requirements),
+            ("molecule", &self.molecule),
+        ] {
+            if files.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("{label} ({})\n", files.len()));
+            for f in files.iter().take(200) {
+                out.push_str(&format!("  {}\n", display_path(&self.root, f)));
+            }
+        }
+        if !self.module_sources.is_empty() {
+            out.push_str(&format!("modules ({})\n", self.module_sources.len()));
+            for (path, base) in self.module_sources.iter().take(200) {
+                out.push_str(&format!(
+                    "  {}{}\n",
+                    base.as_deref().map(|b| format!("{b}.")).unwrap_or_default(),
+                    display_path(&self.root, path)
+                ));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn detects_roles_vars_and_collections() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/site.yml", "- hosts: all\n");
+        mock.add_file("/p/group_vars/all.yml", "a: 1\n");
+        mock.add_file("/p/roles/web/tasks/main.yml", "- debug:\n");
+        mock.add_file(
+            "/p/collections/ansible_collections/acme/tools/plugins/modules/widget.py",
+            "DOCUMENTATION = r'''\nmodule: widget\nshort_description: A widget\n'''\n",
+        );
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure::detect(&project).unwrap();
+        assert_eq!(structure.group_vars, vec!["/p/group_vars/all.yml"]);
+        assert_eq!(structure.roles.len(), 1);
+        assert_eq!(structure.roles[0].name, "web");
+        assert_eq!(structure.collections[0].fqcn(), "acme.tools");
+        assert_eq!(structure.module_sources.len(), 1);
+        assert_eq!(structure.module_sources[0].1.as_deref(), Some("acme.tools"));
+    }
+}

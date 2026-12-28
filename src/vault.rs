@@ -1,0 +1,216 @@
+//! Ansible Vault 1.1 (`AES256`) encryption and decryption.
+//!
+//! The format matches `ansible-vault` (see `VaultAES256` in ansible-core):
+//! PBKDF2-HMAC-SHA256(password, salt, 10000) derives 80 bytes: a 32-byte AES
+//! key, a 32-byte HMAC key and the 16-byte counter IV. The ciphertext is
+//! AES-256-CTR over the PKCS#7-padded plaintext, authenticated with
+//! HMAC-SHA256. The stored payload is the hex encoding of
+//! `hex(salt)\nhex(hmac)\nhex(ciphertext)`.
+
+use aes::Aes256;
+use ctr::cipher::{KeyIvInit, StreamCipher};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+type Aes256Ctr = ctr::Ctr128BE<Aes256>;
+type HmacSha256 = Hmac<Sha256>;
+
+pub const HEADER: &str = "$ANSIBLE_VAULT;1.1;AES256";
+const ITERATIONS: u32 = 10_000;
+const SALT_LEN: usize = 32;
+
+pub fn is_vault(text: &str) -> bool {
+    text.trim_start().starts_with("$ANSIBLE_VAULT;")
+}
+
+/// The vault id from a header such as `$ANSIBLE_VAULT;1.2;AES256;dev`, if any.
+pub fn vault_id(text: &str) -> Option<String> {
+    let header = text.lines().next()?;
+    let mut parts = header.trim().split(';');
+    let _ = parts.next();
+    let _version = parts.next()?;
+    let _cipher = parts.next()?;
+    parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// The header line of a vault text.
+pub fn header(text: &str) -> Option<&str> {
+    let first = text.lines().next()?;
+    first
+        .trim_start()
+        .starts_with("$ANSIBLE_VAULT;")
+        .then_some(first.trim())
+}
+
+fn random_bytes(out: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(out).map_err(|e| format!("failed to generate random vault salt: {e}"))
+}
+
+fn derive(password: &str, salt: &[u8]) -> [u8; 80] {
+    let mut out = [0u8; 80];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, ITERATIONS, &mut out);
+    out
+}
+
+fn pad(data: &[u8]) -> Vec<u8> {
+    let n = 16 - data.len() % 16;
+    let mut out = data.to_vec();
+    out.extend(std::iter::repeat_n(n as u8, n));
+    out
+}
+
+fn unpad(data: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(&last) = data.last() else {
+        return Err("empty vault payload".into());
+    };
+    let n = last as usize;
+    if n == 0 || n > 16 || n > data.len() || !data[data.len() - n..].iter().all(|b| *b == last) {
+        return Err("invalid vault padding (wrong password?)".into());
+    }
+    Ok(data[..data.len() - n].to_vec())
+}
+
+fn seal(plaintext: &str, password: &str, salt: &[u8]) -> Result<String, String> {
+    let derived = derive(password, salt);
+    let (key1, key2, iv) = (&derived[0..32], &derived[32..64], &derived[64..80]);
+    let mut data = pad(plaintext.as_bytes());
+    let mut cipher = Aes256Ctr::new_from_slices(key1, iv).map_err(|e| e.to_string())?;
+    cipher.apply_keystream(&mut data);
+    let mut mac = HmacSha256::new_from_slice(key2).map_err(|e| e.to_string())?;
+    mac.update(&data);
+    let tag = mac.finalize().into_bytes();
+    // ansible-vault stores the hex of a hex-encoded, newline separated payload.
+    let inner = format!(
+        "{}\n{}\n{}",
+        hex::encode(salt),
+        hex::encode(tag),
+        hex::encode(&data)
+    );
+    let hex = hex::encode(inner);
+    let mut out = String::from(HEADER);
+    out.push('\n');
+    for chunk in hex.as_bytes().chunks(80) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub fn encrypt(plaintext: &str, password: &str) -> Result<String, String> {
+    encrypt_with_id(plaintext, password, None)
+}
+
+/// Encrypts like `ansible-vault encrypt --vault-id <id>`, writing the id into the header.
+pub fn encrypt_with_id(
+    plaintext: &str,
+    password: &str,
+    id: Option<&str>,
+) -> Result<String, String> {
+    let mut salt = [0u8; SALT_LEN];
+    random_bytes(&mut salt)?;
+    let sealed = seal(plaintext, password, &salt)?;
+    Ok(match id {
+        Some(id) => sealed.replacen(HEADER, &format!("{HEADER};{id}"), 1),
+        None => sealed,
+    })
+}
+
+pub fn decrypt(text: &str, password: &str) -> Result<String, String> {
+    let header = header(text).ok_or("not an Ansible Vault file")?;
+    let parts: Vec<&str> = header.split(';').collect();
+    if parts.len() < 3 || parts[2] != "AES256" {
+        return Err(format!("unsupported vault header: {header}"));
+    }
+    let body: String = text
+        .lines()
+        .skip(1)
+        .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let inner = hex::decode(body.trim()).map_err(|e| format!("invalid vault body: {e}"))?;
+    let inner = String::from_utf8(inner)
+        .map_err(|_| "invalid vault body: expected hex text".to_string())?;
+    let mut fields = inner.split_whitespace();
+    let (Some(salt), Some(tag), Some(data)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err("vault payload is missing salt, HMAC or ciphertext".into());
+    };
+    let salt = hex::decode(salt).map_err(|e| format!("invalid vault salt: {e}"))?;
+    let tag = hex::decode(tag).map_err(|e| format!("invalid vault HMAC: {e}"))?;
+    let mut data = hex::decode(data).map_err(|e| format!("invalid vault ciphertext: {e}"))?;
+    if data.is_empty() || data.len() % 16 != 0 {
+        return Err("vault ciphertext is truncated".into());
+    }
+    let derived = derive(password, &salt);
+    let (key1, key2, iv) = (&derived[0..32], &derived[32..64], &derived[64..80]);
+    let mut mac = HmacSha256::new_from_slice(key2).map_err(|e| e.to_string())?;
+    mac.update(&data);
+    mac.verify_slice(&tag)
+        .map_err(|_| "HMAC mismatch: wrong password or corrupted vault".to_string())?;
+    let mut cipher = Aes256Ctr::new_from_slices(key1, iv).map_err(|e| e.to_string())?;
+    cipher.apply_keystream(&mut data);
+    let plain = unpad(&data)?;
+    String::from_utf8(plain).map_err(|e| format!("vault plaintext is not UTF-8: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Produced by ansible-core 2.22.1:
+    //   ansible-vault encrypt --vault-password-file pw plain.yml
+    // with `pw` = "hunter2" and `plain.yml` = "secret: value\nlist:\n  - one\n  - two\n".
+    const REAL_VAULT: &str = "$ANSIBLE_VAULT;1.1;AES256
+36303563336563353064623234643261353262386161396436626133363764383535613631353537
+3636313831636566353434306131643265613035376530330a653432616531626136336663366562
+66303933323264623238303230323535646264656565663831616636626263383435663561616537
+6566373332313230350a656333323531633861343465623833633932366436303030386133323536
+34363538643864376665386366323439383862633638646466666664626166636539343337313937
+6531343765656232343161623366323134616262316366396662";
+
+    #[test]
+    fn decrypts_a_real_ansible_vault_file() {
+        assert_eq!(
+            decrypt(REAL_VAULT, "hunter2").unwrap(),
+            "secret: value\nlist:\n  - one\n  - two\n"
+        );
+    }
+
+    #[test]
+    fn encryption_matches_ansible_vault_for_a_fixed_salt() {
+        // VaultAES256.encrypt(b"hello vault\n", VaultSecret(b"s3cret"), salt=[7; 32])
+        // from ansible-core 2.22.1, as the hex body of the vault file.
+        const EXPECTED: &str = "303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730373037303730370a646133616235346566666138376162303762633639323737366561636539633134383430643032393566366532353735333266393261396165653632396331300a3937623962303732663837393339613130383161636130373139366439363438";
+        let salt = [7u8; 32];
+        let ours = seal("hello vault\n", "s3cret", &salt).unwrap();
+        assert!(ours.starts_with(HEADER));
+        let body: String = ours.lines().skip(1).collect();
+        assert_eq!(body, EXPECTED);
+        assert_eq!(decrypt(&ours, "s3cret").unwrap(), "hello vault\n");
+    }
+
+    #[test]
+    fn round_trip() {
+        let plain = "secret: value\nlist:\n  - one\n  - two\n";
+        let vault = encrypt(plain, "hunter2").unwrap();
+        assert!(vault.starts_with(HEADER));
+        assert!(is_vault(&vault));
+        assert_eq!(decrypt(&vault, "hunter2").unwrap(), plain);
+    }
+
+    #[test]
+    fn wrong_password_fails_the_hmac() {
+        let vault = encrypt("x", "right").unwrap();
+        assert!(decrypt(&vault, "wrong").is_err());
+    }
+
+    #[test]
+    fn parses_vault_ids() {
+        assert_eq!(
+            vault_id("$ANSIBLE_VAULT;1.2;AES256;dev\n00").as_deref(),
+            Some("dev")
+        );
+        assert_eq!(vault_id(HEADER), None);
+    }
+}

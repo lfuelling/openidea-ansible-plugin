@@ -1,0 +1,3441 @@
+//! Ansible support for OpenIDEA.
+//!
+//! Features:
+//! * cross-file variable indexing (group_vars, host_vars, roles, playbooks, inventories)
+//! * go-to-definition, completion, document links, hover and diagnostics for variables
+//! * Jinja2 injections into YAML/INI/JSON and underlying-language injections into Jinja
+//! * Ansible Vault encrypt/decrypt/edit/view commands
+//! * ansible-lint diagnostics
+//! * project-structure detection
+//! * module/parameter documentation for collections, modules and FQDNs
+//! * Search Everywhere categories and Run Anything integration
+
+mod jinja;
+mod keywords;
+mod lint;
+mod modules;
+mod nav;
+mod structure;
+mod util;
+mod vars;
+mod vault;
+mod yaml_scan;
+
+use std::collections::{HashMap, HashSet};
+
+use openidea_plugin::diagnostics::DiagnosticsProvider;
+use openidea_plugin::host::{self, Command as HostCommand, Project};
+use openidea_plugin::hover::{Hover, HoverProvider};
+use openidea_plugin::indexing::{Anchor, Document as IndexDocument, DocumentIndexer, Edges};
+use openidea_plugin::language_features::{
+    DocumentLink, DocumentSymbol, FoldRange, Highlight as FeatureHighlight, Injection, Injections,
+    LanguageFeatures,
+};
+use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, Providers};
+use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
+use openidea_plugin::semantic_tokens::{SemanticToken, SemanticTokens, TokenKind, TokenModifier};
+use openidea_plugin::syntax::{
+    Fold, FoldKind, Highlight, Symbol, SymbolKind, SyntaxProvider, Token,
+};
+use openidea_plugin::syntax_decorations::{SyntaxDecorationRequest, SyntaxDecorations, SyntaxMark};
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{
+    ContentAction, ContentTab, ContentTabAction, ContentTabReply, Context, Diagnostic, Error,
+    Event, HttpRequest, Invocation, Location, Plugin, Position, Range, Severity, register_plugin,
+};
+
+use crate::structure::Structure;
+use crate::vars::{VarDef, VarIndex};
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("ansible.lint", "Run ansible-lint"),
+    ("ansible.structure", "Show Ansible project structure"),
+    ("ansible.vault.encrypt", "Encrypt file with Ansible Vault"),
+    ("ansible.vault.decrypt", "Decrypt Ansible Vault file"),
+    ("ansible.vault.edit", "Edit Ansible Vault file"),
+    ("ansible.vault.view", "View decrypted Ansible Vault file"),
+    ("ansible.module-doc", "Show Ansible module documentation"),
+    ("ansible.refresh-index", "Rebuild Ansible variable index"),
+    ("ansible.run-playbook", "Run ansible-playbook"),
+    ("ansible.inventory", "Show Ansible inventory graph"),
+    ("ansible.open-path", "Open a file"),
+];
+
+const MODULE_YELLOW_DARK: &str = "#e8c25b";
+const MODULE_YELLOW_LIGHT: &str = "#9e880d";
+const MODULE_MISSING_DARK: &str = "#f57e84";
+const MODULE_MISSING_LIGHT: &str = "#c62828";
+
+const BECOME_METHODS: &[&str] = &[
+    "sudo",
+    "su",
+    "runas",
+    "doas",
+    "pbrun",
+    "pfexec",
+    "dzdo",
+    "ksu",
+    "machinectl",
+    "sesu",
+    "enable",
+];
+const CONNECTIONS: &[&str] = &[
+    "local",
+    "ssh",
+    "psrp",
+    "winrm",
+    "paramiko_ssh",
+    "docker",
+    "podman",
+    "network_cli",
+    "netconf",
+    "httpapi",
+    "grpc",
+    "aws_ssm",
+    "chroot",
+    "lxc",
+    "lxd",
+    "libvirt_qemu",
+    "libvirt_lxc",
+];
+const STRATEGIES: &[&str] = &[
+    "linear",
+    "free",
+    "host_pinned",
+    "debug",
+    "mitogen_linear",
+    "mitogen_free",
+    "mitogen_host_pinned",
+];
+const SHELLS: &[&str] = &["sh", "csh", "fish", "powershell", "cmd", "pwsh"];
+const JINJA_KEYWORD: (&str, &str) = ("#cf8e6d", "#0033b3");
+const JINJA_STRING: (&str, &str) = ("#6aab73", "#067d17");
+const JINJA_NUMBER: (&str, &str) = ("#2aacb8", "#1750eb");
+const JINJA_OPERATOR: (&str, &str) = ("#bcbec4", "#080808");
+const JINJA_VARIABLE: (&str, &str) = ("#bcbec4", "#080808");
+const JINJA_FILTER: (&str, &str) = ("#56a8f5", "#00627a");
+const JINJA_COMMENT: (&str, &str) = ("#7a7e85", "#8c8c8c");
+
+const BOOLEAN_KEYWORDS: &[&str] = &[
+    "become",
+    "run_once",
+    "ignore_errors",
+    "ignore_unreachable",
+    "check_mode",
+    "diff",
+    "no_log",
+    "force_handlers",
+    "any_errors_fatal",
+    "gather_facts",
+];
+
+const LANGS: &[&str] = &[
+    "yaml",
+    "yml",
+    "jinja",
+    "jinja2",
+    "j2",
+    "ini",
+    "json",
+    "ansible-inventory",
+    "ansible-vault",
+    "ansible",
+];
+
+fn relevant_language(language: &str) -> bool {
+    LANGS.iter().any(|l| l.eq_ignore_ascii_case(language))
+}
+
+fn is_vault_language(language: &str) -> bool {
+    language.eq_ignore_ascii_case("ansible-vault")
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    util::line_starts(text)
+}
+
+fn range_at(doc: &Document, start: usize, end: usize) -> Range {
+    util::range_from_offsets(&doc.text, start, end)
+}
+
+fn default_range() -> Range {
+    Range::new(Position::new(0, 0), Position::new(0, 0))
+}
+
+fn local_def(name: &str, path: &str, text: &str, start: usize, end: usize, source: &str) -> VarDef {
+    let starts = line_starts(text);
+    let pos = util::position(text, &starts, start);
+    let end_pos = util::position(text, &starts, end);
+    VarDef {
+        name: name.to_string(),
+        path: path.to_string(),
+        line: pos.line as usize,
+        start,
+        end,
+        column: pos.character,
+        end_column: end_pos.character,
+        source: source.to_string(),
+    }
+}
+
+/// Definitions visible inside one document.
+fn document_defs(doc: &Document) -> Vec<VarDef> {
+    let mut defs: Vec<VarDef> = yaml_scan::definitions(&doc.text, &doc.path)
+        .into_iter()
+        .map(|d| local_def(&d.name, &doc.path, &doc.text, d.start, d.end, "document"))
+        .collect();
+    for d in jinja::analyze(&doc.text).defs {
+        defs.push(local_def(
+            &d.name, &doc.path, &doc.text, d.start, d.end, "template",
+        ));
+    }
+    defs.dedup_by(|a, b| a.name == b.name && a.line == b.line);
+    defs
+}
+
+fn document_refs(doc: &Document) -> Vec<yaml_scan::VarRef> {
+    yaml_scan::references(&doc.text)
+}
+
+fn lookup_all(index: Option<&VarIndex>, doc_defs: &[VarDef], name: &str) -> Vec<VarDef> {
+    let mut out: Vec<VarDef> = doc_defs
+        .iter()
+        .filter(|d| d.name == name)
+        .cloned()
+        .collect();
+    if let Some(index) = index {
+        for def in index.lookup(name) {
+            if !out.iter().any(|d| d.path == def.path && d.line == def.line) {
+                out.push(def.clone());
+            }
+        }
+    }
+    out
+}
+
+fn nearest_var_def<'a>(doc_path: &str, line: usize, defs: &'a [VarDef]) -> Option<&'a VarDef> {
+    let source_rank = |source: &str| match source {
+        "role vars" | "document" | "template" => 0,
+        "role defaults" => 1,
+        "playbook" => 2,
+        "host_vars" => 3,
+        "group_vars" => 4,
+        "inventory" => 5,
+        _ => 6,
+    };
+    defs.iter().min_by_key(|def| {
+        let same_file = if def.path == doc_path { 0 } else { 1 };
+        let depth_rank = usize::MAX - nav::common_dir_depth(doc_path, &def.path);
+        let line_distance = if def.path == doc_path {
+            def.line.abs_diff(line)
+        } else {
+            0
+        };
+        (
+            same_file,
+            depth_rank,
+            source_rank(&def.source),
+            line_distance,
+            def.line,
+        )
+    })
+}
+
+fn plugin_docs_url(name: &str, suffix: &str, registry: &modules::ModuleRegistry) -> Option<String> {
+    let fqcn = if suffix == "module" {
+        if let Some(module) = registry.find(name) {
+            module.fqcn.clone()
+        } else if is_module_fqcn(name) {
+            name.to_string()
+        } else {
+            return None;
+        }
+    } else if is_module_fqcn(name) {
+        name.to_string()
+    } else if !name.is_empty() && name.bytes().all(util::is_ident) {
+        format!("ansible.builtin.{name}")
+    } else {
+        return None;
+    };
+    let mut parts = fqcn.split('.');
+    let namespace = parts.next()?;
+    let collection = parts.next()?;
+    let module = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!(
+        "https://docs.ansible.com/ansible/latest/collections/{namespace}/{collection}/{module}_{suffix}.html"
+    ))
+}
+
+fn module_docs_url(name: &str, registry: &modules::ModuleRegistry) -> Option<String> {
+    plugin_docs_url(name, "module", registry)
+}
+
+fn collection_docs_url(name: &str) -> Option<String> {
+    let mut parts = name.split('.');
+    let namespace = parts.next()?;
+    let collection = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !namespace.bytes().all(util::is_ident)
+        || !collection.bytes().all(util::is_ident)
+        || namespace.is_empty()
+        || collection.is_empty()
+    {
+        return None;
+    }
+    Some(format!(
+        "https://docs.ansible.com/ansible/latest/collections/{namespace}/{collection}/index.html"
+    ))
+}
+
+fn special_value_diagnostics(doc: &Document) -> Vec<Diagnostic> {
+    let starts = line_starts(&doc.text);
+    let mut out = Vec::new();
+    let mut push = |start: usize, end: usize, message: String, code: &str| {
+        out.push(
+            Diagnostic::new(
+                util::range(&doc.text, &starts, start, end),
+                Severity::Warning,
+                message,
+            )
+            .code(code),
+        );
+    };
+    for key in yaml_scan::scan_keys(&doc.text) {
+        let plugin_list = match key.key.as_str() {
+            "become_method" | "ansible_become_method" => Some(("become method", BECOME_METHODS)),
+            "connection" | "ansible_connection" => Some(("connection plugin", CONNECTIONS)),
+            "strategy" => Some(("strategy plugin", STRATEGIES)),
+            "ansible_shell_type" => Some(("shell plugin", SHELLS)),
+            _ => None,
+        };
+        if let Some((label, allowed)) = plugin_list
+            && let Some((value, start, end)) = nav::scalar_value(&doc.text, &key)
+            && !value.contains("{{")
+            && !value.contains("{%")
+            && !is_module_fqcn(&value)
+            && !allowed.contains(&value.as_str())
+        {
+            push(
+                start,
+                end,
+                format!("Unknown {label} `{value}` (expected a built-in name or FQCN)"),
+                "unknown-ansible-plugin",
+            );
+        }
+        if key.key == "collections" {
+            for collection in nav::collection_refs(&doc.text) {
+                if collection_docs_url(&collection.name).is_none() {
+                    push(
+                        collection.start,
+                        collection.end,
+                        format!(
+                            "Invalid collection name `{}` (expected namespace.collection)",
+                            collection.name
+                        ),
+                        "invalid-collection-name",
+                    );
+                }
+            }
+        }
+        if BOOLEAN_KEYWORDS.contains(&key.key.as_str())
+            && let Some((value, start, end)) = nav::scalar_value(&doc.text, &key)
+            && !value.contains("{{")
+            && !value.contains("{%")
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+            )
+        {
+            push(
+                start,
+                end,
+                format!("Expected a boolean value for `{}`", key.key),
+                "invalid-boolean",
+            );
+        }
+    }
+    out
+}
+
+fn index_names(index: Option<&VarIndex>, doc_defs: &[VarDef]) -> Vec<String> {
+    let mut names: Vec<String> = doc_defs.iter().map(|d| d.name.clone()).collect();
+    if let Some(index) = index {
+        for defs in index.defs.values() {
+            if let Some(def) = defs.first() {
+                names.push(def.name.clone());
+            }
+        }
+    }
+    for magic in [
+        "item",
+        "loop",
+        "hostvars",
+        "groups",
+        "group_names",
+        "inventory_hostname",
+        "omit",
+        "vars",
+        "playbook_dir",
+        "role_path",
+    ] {
+        names.push(magic.to_string());
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn current_word(text: &str, offset: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut start = offset.min(bytes.len());
+    let mut end = start;
+    let word = |b: u8| util::is_ident(b) || b == b'.' || b == b'-';
+    while start > 0 && word(bytes[start - 1]) {
+        start -= 1;
+    }
+    while end < bytes.len() && word(bytes[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Column of a scanned key. Unlike `KeyLine::indent`, this includes the `- `
+/// list marker so sibling keys of a list item share one indentation level.
+fn key_column(starts: &[usize], key: &yaml_scan::KeyLine) -> usize {
+    key.key_start
+        .saturating_sub(starts.get(key.line).copied().unwrap_or(0))
+}
+
+/// The module whose parameters surround `offset`, if any.
+///
+/// Returns the module, the column of its key and the line of its key.
+/// Keys on the current line are excluded so editing a module key itself does
+/// not look like parameter completion inside that module.
+fn enclosing_module<'a>(
+    text: &str,
+    offset: usize,
+    registry: &'a modules::ModuleRegistry,
+) -> Option<(&'a modules::ModuleDoc, usize, usize)> {
+    let starts = line_starts(text);
+    let line = util::line_of(&starts, offset);
+    let keys = yaml_scan::scan_keys(text);
+    let mut stack: Vec<(&yaml_scan::KeyLine, usize, Option<&'a modules::ModuleDoc>)> = Vec::new();
+    for key in &keys {
+        if key.line >= line || key.key_start >= offset {
+            break;
+        }
+        let indent = key_column(&starts, key);
+        while stack
+            .last()
+            .is_some_and(|(_, parent_indent, _)| indent <= *parent_indent)
+        {
+            stack.pop();
+        }
+        stack.push((key, indent, registry.find(&key.key)));
+    }
+    stack
+        .iter()
+        .rev()
+        .find_map(|(key, indent, module)| module.map(|m| (m, *indent, key.line)))
+}
+
+/// Whether a key looks like an Ansible module FQCN (`namespace.collection.module`),
+/// even when its collection is not present in the open project.
+fn is_module_fqcn(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let Some(namespace) = parts.next() else {
+        return false;
+    };
+    let Some(collection) = parts.next() else {
+        return false;
+    };
+    let Some(module) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [namespace, collection, module]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(util::is_ident))
+}
+
+/// Byte offset of the `:` that terminates a scanned mapping key.
+fn key_colon_offset(text: &str, key: &yaml_scan::KeyLine) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = key.key_end.min(bytes.len());
+    while i < bytes.len() && bytes[i] != b':' && bytes[i] != b'\n' {
+        i += 1;
+    }
+    (i < bytes.len() && bytes[i] == b':').then_some(i)
+}
+
+/// The YAML key on the current line that ends before `offset`, if any.
+fn current_line_key(text: &str, offset: usize) -> Option<yaml_scan::KeyLine> {
+    let starts = line_starts(text);
+    let line = util::line_of(&starts, offset);
+    yaml_scan::scan_keys(text)
+        .into_iter()
+        .filter(|k| k.line == line && k.key_end <= offset)
+        .next_back()
+}
+
+/// Whether `start..end` covers a mapping key rather than a value.
+fn is_key_range(text: &str, start: usize, end: usize) -> bool {
+    yaml_scan::scan_keys(text)
+        .iter()
+        .any(|k| k.key_start <= start && k.key_end >= end)
+}
+
+fn yaml_folds(text: &str) -> Vec<FoldRange> {
+    let keys = yaml_scan::scan_keys(text);
+    let mut out = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let mut end = key.line;
+        for next in &keys[i + 1..] {
+            if next.indent > key.indent {
+                end = end.max(next.line);
+            } else {
+                break;
+            }
+        }
+        if end > key.line {
+            out.push(FoldRange {
+                start_line: key.line as u32,
+                end_line: end as u32,
+                kind: "region".into(),
+            });
+        }
+    }
+    out
+}
+
+fn yaml_symbols(doc: &Document, registry: &modules::ModuleRegistry) -> Vec<DocumentSymbol> {
+    let starts = line_starts(&doc.text);
+    let mut out = Vec::new();
+    for key in yaml_scan::scan_keys(&doc.text) {
+        if key.indent > 2 || out.len() >= 500 {
+            continue;
+        }
+        let line_start = starts.get(key.line).copied().unwrap_or(0);
+        let line_end = starts.get(key.line + 1).copied().unwrap_or(doc.text.len());
+        let module = registry.find(&key.key).is_some();
+        out.push(DocumentSymbol {
+            name: key.key.clone(),
+            detail: if module {
+                "module".into()
+            } else {
+                String::new()
+            },
+            kind: if module {
+                "function".into()
+            } else {
+                "variable".into()
+            },
+            range: util::range(&doc.text, &starts, line_start, line_end),
+            selection_range: util::range(&doc.text, &starts, key.key_start, key.key_end),
+            parent: None,
+        });
+    }
+    out
+}
+
+fn underlying_language(path: &str, text: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let known = [
+        (".yml.j2", "yaml"),
+        (".yaml.j2", "yaml"),
+        (".yml.jinja", "yaml"),
+        (".yaml.jinja", "yaml"),
+        (".json.j2", "json"),
+        (".json.jinja", "json"),
+        (".ini.j2", "ini"),
+        (".cfg.j2", "ini"),
+        (".xml.j2", "xml"),
+        (".html.j2", "html"),
+        (".htm.j2", "html"),
+        (".md.j2", "markdown"),
+        (".py.j2", "python"),
+    ];
+    for (suffix, language) in known {
+        if name.ends_with(suffix) {
+            return Some(language.to_string());
+        }
+    }
+    // Templates without a telling suffix: guess YAML when the static text looks like YAML.
+    let outside = jinja::outside(text, &jinja::spans(text));
+    let looks_yaml = outside.iter().any(|(start, end)| {
+        text[*start..*end].lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && trimmed.contains(':')
+                && !trimmed.starts_with("{{")
+        })
+    });
+    if looks_yaml {
+        Some("yaml".into())
+    } else {
+        None
+    }
+}
+
+fn vault_highlights(text: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for (i, line) in text.split('\n').enumerate() {
+        let start = offset;
+        let end = offset + line.len();
+        if i == 0 && line.starts_with("$ANSIBLE_VAULT") {
+            out.push(Token {
+                range: start..end,
+                kind: Highlight::Keyword,
+            });
+        } else if !line.trim().is_empty() {
+            let lead = line.len() - line.trim_start().len();
+            out.push(Token {
+                range: start + lead..end,
+                kind: Highlight::Number,
+            });
+        }
+        offset = end + 1;
+    }
+    out
+}
+
+fn inventory_highlights(text: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let start = offset;
+        let end = offset + line.len();
+        offset = end + 1;
+        let trimmed = line.trim_start();
+        let lead = line.len() - trimmed.len();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            out.push(Token {
+                range: start + lead..end,
+                kind: Highlight::Comment,
+            });
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            out.push(Token {
+                range: start + lead..end,
+                kind: Highlight::Keyword,
+            });
+            continue;
+        }
+        if let Some(eq) = line.find('=') {
+            let key_start = start + lead;
+            let key_end = start + eq;
+            out.push(Token {
+                range: key_start..key_end,
+                kind: Highlight::Property,
+            });
+            let value_start = start + eq + 1;
+            if value_start < end {
+                out.push(Token {
+                    range: value_start..end,
+                    kind: Highlight::String,
+                });
+            }
+        }
+        for span in jinja::spans(line) {
+            out.push(Token {
+                range: start + span.start..start + span.end,
+                kind: Highlight::Variable,
+            });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugin state and cache
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Cache {
+    root: String,
+    generation: u64,
+    index: VarIndex,
+    structure: Structure,
+    modules: modules::ModuleRegistry,
+    handlers: Vec<nav::HandlerDef>,
+    inventory: Vec<nav::InventorySymbol>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultAction {
+    Encrypt,
+    Decrypt,
+    Edit,
+    View,
+}
+
+#[derive(Clone, Debug)]
+struct PendingVault {
+    action: VaultAction,
+    path: String,
+}
+
+#[derive(Default)]
+pub struct AnsiblePlugin {
+    cache: Option<Cache>,
+    /// Module FQCNs reported by `ansible-doc --list --json`, including installed
+    /// collections outside the open project.
+    installed_modules: Option<HashSet<String>>,
+    pending_vault: Option<PendingVault>,
+    vault_passwords: HashMap<String, String>,
+    doc_cache: HashMap<String, modules::ModuleDoc>,
+}
+
+impl AnsiblePlugin {
+    fn load_installed_modules(&mut self, project: &Project) {
+        if self.installed_modules.is_some() {
+            return;
+        }
+        let Ok(output) = project.run_process(
+            "ansible-doc",
+            &["--list".to_string(), "--json".to_string()],
+            None,
+        ) else {
+            return;
+        };
+        if output.status != Some(0) {
+            return;
+        }
+        let Ok(serde_json::Value::Object(modules)) =
+            serde_json::from_str::<serde_json::Value>(&output.stdout)
+        else {
+            return;
+        };
+        let modules: HashSet<String> = modules
+            .keys()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        if !modules.is_empty() {
+            self.installed_modules = Some(modules);
+        }
+    }
+
+    fn module_known(&self, name: &str, registry: &modules::ModuleRegistry) -> bool {
+        registry.find(name).is_some()
+            || self
+                .installed_modules
+                .as_ref()
+                .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
+    }
+
+    fn module_doc_url_for(&self, name: &str) -> Option<String> {
+        let builtins;
+        let registry = match self.cache.as_ref() {
+            Some(cache) => &cache.modules,
+            None => {
+                builtins = modules::ModuleRegistry::new();
+                &builtins
+            }
+        };
+        module_docs_url(name, registry)
+    }
+
+    fn cache_module_doc(&mut self, key: &str, doc: modules::ModuleDoc) -> modules::ModuleDoc {
+        self.doc_cache.insert(key.to_ascii_lowercase(), doc.clone());
+        self.doc_cache
+            .insert(doc.fqcn.to_ascii_lowercase(), doc.clone());
+        self.doc_cache
+            .insert(doc.name.to_ascii_lowercase(), doc.clone());
+        doc
+    }
+
+    fn resolve_module_doc(
+        &mut self,
+        name: &str,
+        project: Option<&Project>,
+        allow_slow: bool,
+    ) -> Option<modules::ModuleDoc> {
+        let key = name.trim().to_ascii_lowercase();
+        if let Some(doc) = self.doc_cache.get(&key) {
+            return Some(doc.clone());
+        }
+        if allow_slow {
+            let mut installed_doc = None;
+            if let Some(project) = project {
+                if let Ok(output) =
+                    project.run_process("ansible-doc", &["-j".to_string(), name.to_string()], None)
+                    && output.status == Some(0)
+                    && let Some(doc) =
+                        modules::ModuleDoc::from_ansible_doc_json(name, &output.stdout)
+                {
+                    installed_doc = Some(doc);
+                }
+            } else if let Ok(projects) = host::projects()
+                && let Some(project) = projects.first()
+                && let Ok(output) =
+                    project.run_process("ansible-doc", &["-j".to_string(), name.to_string()], None)
+                && output.status == Some(0)
+                && let Some(doc) = modules::ModuleDoc::from_ansible_doc_json(name, &output.stdout)
+            {
+                installed_doc = Some(doc);
+            }
+            if let Some(doc) = installed_doc {
+                return Some(self.cache_module_doc(&key, doc));
+            }
+            if let Some(url) = self.module_doc_url_for(name) {
+                let mut request = HttpRequest::get(&url);
+                request.timeout_ms = Some(8000);
+                if let Ok(response) = host::fetch(&request)
+                    && response.status == 200
+                    && let Some(doc) = modules::ModuleDoc::from_online_html(name, &response.text())
+                {
+                    return Some(self.cache_module_doc(&key, doc));
+                }
+            }
+        }
+        let builtins;
+        let registry = match self.cache.as_ref() {
+            Some(cache) => &cache.modules,
+            None => {
+                builtins = modules::ModuleRegistry::new();
+                &builtins
+            }
+        };
+        registry.find(name).cloned()
+    }
+
+    fn ensure_cache(&mut self, project: &Project, refresh: bool) -> Result<(), Error> {
+        let root = project.root()?;
+        let generation = project.generation().unwrap_or(0);
+        if !refresh
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.root == root && c.generation == generation)
+        {
+            return Ok(());
+        }
+        let structure = Structure::detect(project)?;
+        let max = host::setting_number("ansible.index.maxFiles")
+            .unwrap_or(2000.0)
+            .max(10.0) as usize;
+        let index = VarIndex::build(project, &structure, max)?;
+        let mut modules = modules::ModuleRegistry::new();
+        for (path, base) in structure.module_sources.iter().take(1000) {
+            if let Ok(text) = project.read_file(path) {
+                modules.add_python_module(path, &text, base.as_deref());
+            }
+        }
+        let mut handlers = Vec::new();
+        for role in &structure.roles {
+            for path in &role.handlers {
+                if let Ok(text) = project.read_file(path) {
+                    handlers.extend(nav::parse_handlers(&text, path, true));
+                }
+            }
+        }
+        for path in structure.playbooks.iter().take(1000) {
+            if let Ok(text) = project.read_file(path) {
+                handlers.extend(nav::parse_handlers(&text, path, false));
+            }
+        }
+        let mut inventory_files = structure.inventories.clone();
+        for path in &structure.yaml_files {
+            let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            if name == "hosts.yml"
+                || name == "hosts.yaml"
+                || name.starts_with("inventory.")
+                || path.contains("/inventory/")
+            {
+                if !inventory_files.contains(path) {
+                    inventory_files.push(path.clone());
+                }
+            }
+        }
+        let mut inventory = Vec::new();
+        for path in inventory_files {
+            if let Ok(text) = project.read_file(&path) {
+                inventory.extend(nav::parse_inventory(&text, &path));
+            }
+        }
+        self.cache = Some(Cache {
+            root,
+            generation,
+            index,
+            structure,
+            modules,
+            handlers,
+            inventory,
+        });
+        Ok(())
+    }
+
+    fn index_for_path(&mut self, path: &str) -> Option<&VarIndex> {
+        let project = host::project_of(path)?;
+        if self.ensure_cache(&project, false).is_err() {
+            return None;
+        }
+        self.cache.as_ref().map(|c| &c.index)
+    }
+
+    fn variable_completions(&mut self, doc: &Document, prefix: &str) -> Vec<CompletionItem> {
+        let doc_defs = document_defs(doc);
+        let index = self.index_for_path(&doc.path);
+        let names = index_names(index, &doc_defs);
+        let mut out = Vec::new();
+        for name in names {
+            if !prefix.is_empty()
+                && !name
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let detail = lookup_all(index, &doc_defs, &name)
+                .first()
+                .map(|d| format!("{} ({})", d.source, d.path))
+                .unwrap_or_else(|| "built-in".into());
+            let mut item = CompletionItem::new(&name, CompletionKind::Variable);
+            item.detail = Some(detail);
+            item.sort_text = Some(format!("0{name}"));
+            out.push(item);
+            if out.len() >= 300 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn module_completions(
+        &self,
+        prefix: &str,
+        registry: &modules::ModuleRegistry,
+    ) -> Vec<CompletionItem> {
+        let mut out = Vec::new();
+        for module in registry.all() {
+            let label = if module.fqcn.starts_with("ansible.builtin.") || module.fqcn == module.name
+            {
+                module.name.as_str()
+            } else {
+                module.fqcn.as_str()
+            };
+            if !prefix.is_empty()
+                && !label
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+                && !module
+                    .fqcn
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let mut item = CompletionItem::new(label, CompletionKind::Module);
+            if let Some(doc) = self
+                .doc_cache
+                .get(&module.fqcn.to_ascii_lowercase())
+                .or_else(|| self.doc_cache.get(&module.name.to_ascii_lowercase()))
+            {
+                item.detail = Some(doc.summary.clone());
+                item.documentation = Some(doc.render());
+            } else {
+                item.detail = Some(module.summary.clone());
+                item.documentation = Some(module.render());
+            }
+            out.push(item);
+            if out.len() >= 300 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn keyword_completions(
+        &self,
+        prefix: &str,
+        registry: &modules::ModuleRegistry,
+    ) -> Vec<CompletionItem> {
+        let mut out = Vec::new();
+        for keyword in keywords::KEYWORDS {
+            if registry.find(keyword.name).is_some() {
+                continue;
+            }
+            if !prefix.is_empty()
+                && !keyword
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let mut item = CompletionItem::new(keyword.name, CompletionKind::Keyword);
+            item.detail = Some(keyword.summary.to_string());
+            item.documentation = Some(keyword.render());
+            item.sort_text = Some(format!("1{}", keyword.name));
+            out.push(item);
+        }
+        out
+    }
+
+    fn parameter_completions(
+        &self,
+        doc: &Document,
+        module: &modules::ModuleDoc,
+        module_indent: usize,
+        module_line: usize,
+        offset: usize,
+        prefix: &str,
+    ) -> Vec<CompletionItem> {
+        let starts = line_starts(&doc.text);
+        let line = util::line_of(&starts, offset);
+        let keys = yaml_scan::scan_keys(&doc.text);
+        let mut existing: HashSet<String> = HashSet::new();
+        for key in &keys {
+            if key.line <= module_line {
+                continue;
+            }
+            if key_column(&starts, key) <= module_indent {
+                break;
+            }
+            if key.line < line {
+                existing.insert(key.key.clone());
+            }
+        }
+        let cached = self
+            .doc_cache
+            .get(&module.fqcn.to_ascii_lowercase())
+            .or_else(|| self.doc_cache.get(&module.name.to_ascii_lowercase()));
+        let module = cached.unwrap_or(module);
+        let mut out = Vec::new();
+        for param in &module.params {
+            if existing.contains(&param.name) {
+                continue;
+            }
+            if !prefix.is_empty()
+                && !param
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let mut item = CompletionItem::new(param.name.as_str(), CompletionKind::Property);
+            let mut detail = if param.required {
+                "required".to_string()
+            } else {
+                "optional".to_string()
+            };
+            if !param.ty.is_empty() {
+                detail.push_str(&format!(", {}", param.ty));
+            }
+            item.detail = Some(detail);
+            item.documentation = module
+                .render_param(&param.name)
+                .or_else(|| Some(param.description.clone()));
+            item.insert_text = format!("{}: ", param.name);
+            item.sort_text = Some(format!(
+                "{}{}",
+                if param.required { 0 } else { 1 },
+                param.name
+            ));
+            out.push(item);
+        }
+        out
+    }
+
+    fn parameter_choice_completions(
+        &self,
+        module: &modules::ModuleDoc,
+        param_name: &str,
+    ) -> Vec<CompletionItem> {
+        let Some(param) = module.param(param_name) else {
+            return Vec::new();
+        };
+        let documentation = module.render_param(&param.name);
+        param
+            .choices
+            .iter()
+            .map(|choice| {
+                let mut item = CompletionItem::new(choice, CompletionKind::EnumMember);
+                item.detail = Some(format!("{} choice", param.name));
+                item.documentation = documentation.clone();
+                item
+            })
+            .collect()
+    }
+
+    fn lint_project(&mut self, project: &Project, target: Option<String>) -> Result<String, Error> {
+        let root = project.root()?;
+        let executable = host::setting_string("ansible.lint.executable")
+            .unwrap_or_else(|| "ansible-lint".to_string());
+        let mut args = vec!["-f".to_string(), "json".to_string()];
+        if let Some(target) = &target {
+            args.push(util::display_path(&root, target));
+        }
+        let output = project.run_process(&executable, &args, None)?;
+        let issues = lint::parse(&output.stdout);
+        let mut grouped: HashMap<String, Vec<Diagnostic>> = HashMap::new();
+        for issue in &issues {
+            let Some(file) = &issue.file else { continue };
+            let path = if file.starts_with('/') {
+                file.clone()
+            } else {
+                util::join(&root, file)
+            };
+            let start = Position::new(issue.line.saturating_sub(1), issue.column.saturating_sub(1));
+            let range = Range::new(start, Position::new(start.line, start.character + 1));
+            let mut diagnostic = Diagnostic::new(range, issue.severity, issue.message.clone())
+                .code(issue.rule.clone());
+            diagnostic.source = Some("ansible-lint".into());
+            grouped.entry(path).or_default().push(diagnostic);
+        }
+        for (path, diagnostics) in &grouped {
+            let _ = host::publish_diagnostics(path, diagnostics);
+        }
+        let mut report = String::new();
+        if issues.is_empty() {
+            report.push_str("ansible-lint: no issues found.\n");
+            if output.status != Some(0) && !output.stderr.trim().is_empty() {
+                report.push_str(&output.stderr);
+            }
+        } else {
+            report.push_str(&format!("ansible-lint: {} issue(s)\n\n", issues.len()));
+            for issue in &issues {
+                report.push_str(&format!(
+                    "{}:{}:{}: {} {}\n",
+                    issue.file.as_deref().unwrap_or("<unknown>"),
+                    issue.line,
+                    issue.column,
+                    issue.rule,
+                    issue.message
+                ));
+            }
+        }
+        let _ = host::output_clear("Ansible Lint");
+        let _ = host::output_append("Ansible Lint", &report);
+        let _ = host::output_reveal("Ansible Lint");
+        Ok(if issues.is_empty() {
+            "ansible-lint found no issues".into()
+        } else {
+            format!("ansible-lint found {} issue(s)", issues.len())
+        })
+    }
+
+    fn module_doc_text(&mut self, name: &str, project: Option<&Project>) -> Result<String, Error> {
+        self.resolve_module_doc(name, project, true)
+            .map(|doc| doc.render())
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "module documentation for `{name}` (try ansible-doc)"
+                ))
+            })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugin lifecycle and commands
+// ---------------------------------------------------------------------------------------------
+
+impl Plugin for AnsiblePlugin {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        if let Ok(projects) = host::projects()
+            && let Some(project) = projects.first()
+        {
+            self.load_installed_modules(project);
+        }
+        Ok(())
+    }
+
+    fn deactivate(&mut self) {}
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        match id {
+            "ansible.lint" => {
+                let project = ctx
+                    .project()
+                    .or_else(host::invoking_project)
+                    .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+                let target = ctx
+                    .selected_paths()
+                    .first()
+                    .cloned()
+                    .or_else(|| ctx.editor().map(|e| e.path()));
+                self.lint_project(&project, target).map(Some)
+            }
+            "ansible.structure" => {
+                let project = ctx
+                    .project()
+                    .or_else(host::invoking_project)
+                    .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+                self.ensure_cache(&project, true)?;
+                let tree = self
+                    .cache
+                    .as_ref()
+                    .map(|c| c.structure.tree())
+                    .unwrap_or_default();
+                let _ = host::output_clear("Ansible Structure");
+                let _ = host::output_append("Ansible Structure", &tree);
+                let _ = host::output_reveal("Ansible Structure");
+                Ok(Some(format!(
+                    "detected {} playbook/template file(s), {} role(s)",
+                    self.cache
+                        .as_ref()
+                        .map(|c| c.structure.playbooks.len())
+                        .unwrap_or(0),
+                    self.cache
+                        .as_ref()
+                        .map(|c| c.structure.roles.len())
+                        .unwrap_or(0)
+                )))
+            }
+            "ansible.refresh-index" => {
+                let project = ctx
+                    .project()
+                    .or_else(host::invoking_project)
+                    .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+                self.installed_modules = None;
+                self.doc_cache.clear();
+                self.load_installed_modules(&project);
+                self.ensure_cache(&project, true)?;
+                let (files, defs) = self
+                    .cache
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            c.index.files,
+                            c.index.defs.values().map(|v| v.len()).sum::<usize>(),
+                        )
+                    })
+                    .unwrap_or((0, 0));
+                Ok(Some(format!(
+                    "indexed {files} file(s), {defs} variable definition(s)"
+                )))
+            }
+            "ansible.vault.encrypt" => self.vault_command(ctx, VaultAction::Encrypt),
+            "ansible.vault.decrypt" => self.vault_command(ctx, VaultAction::Decrypt),
+            "ansible.vault.edit" => self.vault_command(ctx, VaultAction::Edit),
+            "ansible.vault.view" => self.vault_command(ctx, VaultAction::View),
+            "ansible.module-doc" => {
+                let name = match arg {
+                    Some(arg) if !arg.trim().is_empty() => arg.trim().to_string(),
+                    _ => host::input("Ansible module (name or FQDN)", None)?.unwrap_or_default(),
+                };
+                if name.is_empty() {
+                    return Err(Error::Cancelled);
+                }
+                let project = ctx.project().or_else(host::invoking_project);
+                if let Some(project) = &project {
+                    let _ = self.ensure_cache(project, false);
+                }
+                let text = self.module_doc_text(&name, project.as_ref())?;
+                let _ = host::output_clear("Ansible Modules");
+                let _ = host::output_append("Ansible Modules", &text);
+                let _ = host::output_reveal("Ansible Modules");
+                Ok(Some(format!("documentation for {name}")))
+            }
+            "ansible.run-playbook" => {
+                let project = ctx
+                    .project()
+                    .or_else(host::invoking_project)
+                    .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+                let path = ctx
+                    .selected_paths()
+                    .first()
+                    .cloned()
+                    .or_else(|| ctx.editor().map(|e| e.path()))
+                    .ok_or_else(|| Error::Invalid("select a playbook first".into()))?;
+                let root = project.root()?;
+                let rel = util::display_path(&root, &path);
+                let command = HostCommand::new("ansible-playbook").arg(&rel);
+                host::open_terminal_session_in(
+                    "ansible-playbook",
+                    "ansible-playbook",
+                    &command,
+                    &root,
+                )?;
+                Ok(Some("started ansible-playbook".into()))
+            }
+            "ansible.inventory" => {
+                let project = ctx
+                    .project()
+                    .or_else(host::invoking_project)
+                    .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+                let output =
+                    project.run_process("ansible-inventory", &["--graph".to_string()], None)?;
+                let _ = host::output_clear("Ansible Inventory");
+                let _ = host::output_append("Ansible Inventory", &output.stdout);
+                let _ = host::output_reveal("Ansible Inventory");
+                Ok(Some(
+                    "inventory graph written to the Ansible Inventory panel".into(),
+                ))
+            }
+            "ansible.open-path" => {
+                let path = arg.ok_or_else(|| Error::Invalid("missing path".into()))?;
+                host::open_location(path, 0, 0)?;
+                Ok(Some(path.to_string()))
+            }
+            _ => Err(Error::NotFound(id.to_string())),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        for event in events {
+            if let Event::Other { kind, data } = event
+                && kind == "content-tab-action"
+                && let Ok(action) = serde_json::from_str::<ContentTabAction>(data)
+            {
+                let _ = self.handle_vault_action_event(action, ctx);
+            }
+        }
+    }
+}
+
+impl Views for AnsiblePlugin {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        _ctx: &Invocation,
+    ) -> Result<View, Error> {
+        if view == "vault-password" {
+            Ok(View::message(""))
+        } else {
+            Err(Error::NotFound(view.to_string()))
+        }
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
+        if view != "vault-password" {
+            return Err(Error::NotFound(view.to_string()));
+        }
+        match event {
+            ViewEvent::Message(message) => {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) else {
+                    return Ok(());
+                };
+                let Some(password) = value
+                    .get("password")
+                    .and_then(|value| value.as_str())
+                    .filter(|password| !password.is_empty())
+                else {
+                    return Ok(());
+                };
+                let Some(pending) = self.pending_vault.take() else {
+                    return Ok(());
+                };
+                if let Err(error) =
+                    self.perform_vault_action(&pending.path, pending.action, password)
+                {
+                    let _ = host::notify(
+                        openidea_plugin::NotificationLevel::Error,
+                        "Ansible Vault",
+                        &error.to_string(),
+                    );
+                }
+                Ok(())
+            }
+            ViewEvent::Other { kind, .. } if kind == "closed" => {
+                self.pending_vault = None;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl AnsiblePlugin {
+    fn vault_command(
+        &mut self,
+        ctx: &Invocation,
+        action: VaultAction,
+    ) -> Result<Option<String>, Error> {
+        let editor_path = ctx.editor().map(|e| e.path());
+        let path = ctx
+            .selected_paths()
+            .first()
+            .cloned()
+            .or(editor_path)
+            .ok_or_else(|| Error::Invalid("open or select a vault file first".into()))?;
+        let _project = ctx
+            .project()
+            .or_else(|| host::project_of(&path))
+            .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+        self.pending_vault = Some(PendingVault { action, path });
+        host::reveal_view("vault-password")?;
+        Ok(None)
+    }
+
+    fn perform_vault_action(
+        &mut self,
+        path: &str,
+        action: VaultAction,
+        password: &str,
+    ) -> Result<(), Error> {
+        let project =
+            host::project_of(path).ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+        let text = project.read_file(path)?;
+        match action {
+            VaultAction::Encrypt => {
+                if vault::is_vault(&text) {
+                    let _ = host::notify(
+                        openidea_plugin::NotificationLevel::Info,
+                        "Ansible Vault",
+                        "The file is already encrypted.",
+                    );
+                    return Ok(());
+                }
+                let encrypted = vault::encrypt(&text, password).map_err(Error::Failed)?;
+                project.write_file(path, &encrypted)?;
+                let body = format!(
+                    "Encrypted {}",
+                    util::display_path(&project.root().unwrap_or_default(), path)
+                );
+                let _ = host::notify(
+                    openidea_plugin::NotificationLevel::Info,
+                    "Ansible Vault",
+                    &body,
+                );
+            }
+            VaultAction::Decrypt | VaultAction::View | VaultAction::Edit => {
+                if !vault::is_vault(&text) {
+                    return Err(Error::Invalid(
+                        "the file is not an Ansible Vault file".into(),
+                    ));
+                }
+                let plain = vault::decrypt(&text, password).map_err(Error::Failed)?;
+                match action {
+                    VaultAction::View => {
+                        let _ = host::output_clear("Ansible Vault");
+                        let _ = host::output_append("Ansible Vault", &plain);
+                        let _ = host::output_reveal("Ansible Vault");
+                    }
+                    VaultAction::Edit => {
+                        self.vault_passwords
+                            .insert(path.to_string(), password.to_string());
+                        let file_name = path.rsplit('/').next().unwrap_or(path).to_string();
+                        let lower = path.to_ascii_lowercase();
+                        let language = if lower.ends_with(".yml") || lower.ends_with(".yaml") {
+                            Some("yaml".to_string())
+                        } else if lower.ends_with(".json") {
+                            Some("json".to_string())
+                        } else if lower.ends_with(".ini") {
+                            Some("ini".to_string())
+                        } else {
+                            Some("text".to_string())
+                        };
+                        host::open_content_tab(&ContentTab {
+                            key: format!("ansible-vault-edit:{path}"),
+                            title: format!("{file_name} (decrypted)"),
+                            file_name: Some(file_name),
+                            language,
+                            content: plain,
+                            read_only: false,
+                            actions: vec![ContentAction {
+                                id: "save".into(),
+                                label: "Save encrypted".into(),
+                                icon: Some("green-checkmark".into()),
+                                primary: true,
+                                save: true,
+                            }],
+                        })?;
+                    }
+                    VaultAction::Decrypt => {
+                        if !host::confirm(
+                            "Decrypt Ansible Vault",
+                            "The file will be stored as plain text. Continue?",
+                        )? {
+                            return Err(Error::Cancelled);
+                        }
+                        project.write_file(path, &plain)?;
+                    }
+                    VaultAction::Encrypt => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_vault_action_event(
+        &mut self,
+        action: ContentTabAction,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let Some(path) = action.key.strip_prefix("ansible-vault-edit:") else {
+            return Ok(());
+        };
+        if action.action != "save" {
+            return Ok(());
+        }
+        let Some(password) = self.vault_passwords.get(path).cloned() else {
+            let _ = host::reply_content_tab(
+                &action.request_id,
+                &ContentTabReply {
+                    error: Some("Vault password session expired; reopen the file.".into()),
+                    ..Default::default()
+                },
+            );
+            return Ok(());
+        };
+        let project = host::project_of(path).or_else(|| ctx.project());
+        let Some(project) = project else {
+            let _ = host::reply_content_tab(
+                &action.request_id,
+                &ContentTabReply {
+                    error: Some("not inside a project".into()),
+                    ..Default::default()
+                },
+            );
+            return Ok(());
+        };
+        let text = project.read_file(path).unwrap_or_default();
+        let id = vault::vault_id(&text);
+        match vault::encrypt_with_id(&action.content, &password, id.as_deref())
+            .map_err(Error::Failed)
+            .and_then(|encrypted| project.write_file(path, &encrypted))
+        {
+            Ok(()) => {
+                let _ = host::reply_content_tab(
+                    &action.request_id,
+                    &ContentTabReply {
+                        saved: Some(true),
+                        status: Some("Encrypted and saved".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            Err(error) => {
+                let _ = host::reply_content_tab(
+                    &action.request_id,
+                    &ContentTabReply {
+                        error: Some(error.to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------------------------
+
+impl Providers for AnsiblePlugin {
+    fn completion(
+        &mut self,
+        doc: &Document,
+        at: Position,
+        _trigger: Option<&str>,
+    ) -> Vec<CompletionItem> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        let starts = line_starts(&doc.text);
+        let offset = util::offset(&doc.text, &starts, at);
+        let line = util::line_of(&starts, offset);
+        let line_start = starts[line];
+        let before = &doc.text[line_start..offset];
+        let (word_start, word_end) = current_word(&doc.text, offset);
+        let prefix = &doc.text[word_start..word_end.min(offset)];
+        // Make the module registry available before borrowing it below.
+        let _ = self.index_for_path(&doc.path);
+        let jinja = jinja::in_block(&doc.text, offset);
+        let dash = before.trim_start().starts_with("- ") && !before.contains(':');
+        let colonish = before.trim().ends_with(':') || before.contains(':');
+        let after_colon = before.contains(':');
+        let current_key = current_line_key(&doc.text, offset);
+        // Decide the branch while the registry borrow is alive, then act on owned data so the
+        // mutable variable-completion path is not blocked by the borrow.
+        enum Choice {
+            Variable,
+            Parameter(modules::ModuleDoc, usize, usize),
+            Choices(modules::ModuleDoc, String),
+            Module,
+        }
+        let choice = if jinja {
+            Choice::Variable
+        } else {
+            let builtins;
+            let registry = match self.cache.as_ref() {
+                Some(cache) => &cache.modules,
+                None => {
+                    builtins = modules::ModuleRegistry::new();
+                    &builtins
+                }
+            };
+            if let Some((module, module_indent, module_line)) =
+                enclosing_module(&doc.text, offset, registry)
+            {
+                if after_colon {
+                    if let Some(key) = &current_key
+                        && module
+                            .param(&key.key)
+                            .is_some_and(|p| !p.choices.is_empty())
+                    {
+                        Choice::Choices(module.clone(), key.key.clone())
+                    } else {
+                        Choice::Variable
+                    }
+                } else {
+                    Choice::Parameter(module.clone(), module_indent, module_line)
+                }
+            } else if dash || !colonish {
+                Choice::Module
+            } else {
+                Choice::Variable
+            }
+        };
+        let items = match choice {
+            Choice::Variable => self.variable_completions(doc, prefix),
+            Choice::Parameter(module, module_indent, module_line) => {
+                self.parameter_completions(doc, &module, module_indent, module_line, offset, prefix)
+            }
+            Choice::Choices(module, param) => self.parameter_choice_completions(&module, &param),
+            Choice::Module => {
+                let builtins;
+                let registry = match self.cache.as_ref() {
+                    Some(cache) => &cache.modules,
+                    None => {
+                        builtins = modules::ModuleRegistry::new();
+                        &builtins
+                    }
+                };
+                let mut items = self.module_completions(prefix, registry);
+                items.extend(self.keyword_completions(prefix, registry));
+                items.truncate(300);
+                items
+            }
+        };
+        let replace = if word_end > word_start {
+            Some(range_at(doc, word_start, word_end))
+        } else {
+            None
+        };
+        let items = items
+            .into_iter()
+            .map(|mut item| {
+                if item.replace.is_none() {
+                    item.replace = replace;
+                }
+                item
+            })
+            .collect();
+        items
+    }
+
+    fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        let starts = line_starts(&doc.text);
+        let offset = util::offset(&doc.text, &starts, at);
+        let line = util::line_of(&starts, offset);
+        let project = host::project_of(&doc.path);
+        if let Some(project) = &project {
+            let _ = self.ensure_cache(project, false);
+        }
+        let cache = self.cache.as_ref();
+        let builtins;
+        let registry = match cache {
+            Some(cache) => &cache.modules,
+            None => {
+                builtins = modules::ModuleRegistry::new();
+                &builtins
+            }
+        };
+        if let Some(href) = nav::host_ref_at(&doc.text, offset)
+            && let Some(cache) = cache
+            && let Some(symbol) =
+                nav::find_inventory_symbol(&cache.inventory, &doc.path, &href.name)
+        {
+            return vec![Location {
+                path: symbol.path.clone(),
+                range: Range::new(
+                    Position::new(symbol.line as u32, symbol.column),
+                    Position::new(symbol.line as u32, symbol.end_column),
+                ),
+            }];
+        }
+        if let Some(role_ref) = nav::role_ref_at(&doc.text, offset)
+            && let Some(cache) = cache
+            && let Some(role) = nav::find_role(&cache.structure, &role_ref.name)
+        {
+            let target = role
+                .tasks
+                .first()
+                .or(role.defaults.first())
+                .or(role.vars.first())
+                .cloned()
+                .unwrap_or_else(|| format!("{}/tasks/main.yml", role.path.trim_end_matches('/')));
+            return vec![Location {
+                path: target,
+                range: default_range(),
+            }];
+        }
+        if let Some(href) = nav::handler_ref_at(&doc.text, offset)
+            && let Some(cache) = cache
+            && let Some(handler) = nav::find_handler(&cache.handlers, &doc.path, &href.name)
+        {
+            return vec![Location {
+                path: handler.path.clone(),
+                range: Range::new(
+                    Position::new(handler.line as u32, handler.column),
+                    Position::new(handler.line as u32, handler.end_column),
+                ),
+            }];
+        }
+        if let Some(fref) = nav::file_ref_at(&doc.text, offset, registry)
+            && let (Some(project), Some(cache)) = (&project, cache)
+            && let Some(target) = nav::resolve_file_ref(project, &cache.structure, &doc.path, &fref)
+        {
+            return vec![Location {
+                path: target,
+                range: default_range(),
+            }];
+        }
+        let name = jinja::ref_at(&doc.text, offset)
+            .map(|r| r.name)
+            .or_else(|| util::word_at(&doc.text, at).map(|(_, _, w)| w))
+            .or_else(|| util::dotted_word_at(&doc.text, at).map(|(_, _, w)| w));
+        let Some(name) = name else { return Vec::new() };
+        let local_def = jinja::def_at(&doc.text, offset);
+        let doc_defs = document_defs(doc);
+        let index = cache.map(|cache| &cache.index);
+        let defs = lookup_all(index, &doc_defs, &name);
+        if let Some(def) = nearest_var_def(&doc.path, line, &defs) {
+            return vec![Location {
+                path: def.path.clone(),
+                range: Range::new(
+                    Position::new(def.line as u32, def.column),
+                    Position::new(def.line as u32, def.end_column),
+                ),
+            }];
+        }
+        if let Some(def) = local_def {
+            return vec![Location {
+                path: doc.path.clone(),
+                range: range_at(doc, def.start, def.end),
+            }];
+        }
+        Vec::new()
+    }
+}
+
+impl LanguageFeatures for AnsiblePlugin {
+    fn document_links(&mut self, doc: &Document) -> Vec<DocumentLink> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        let project = host::project_of(&doc.path);
+        if let Some(project) = &project {
+            let _ = self.ensure_cache(project, false);
+        }
+        let cache = self.cache.as_ref();
+        let builtins;
+        let registry = match cache {
+            Some(cache) => &cache.modules,
+            None => {
+                builtins = modules::ModuleRegistry::new();
+                &builtins
+            }
+        };
+        let doc_defs = document_defs(doc);
+        let index = cache.map(|cache| &cache.index);
+        let mut out = Vec::new();
+        for reference in document_refs(doc) {
+            let defs = lookup_all(index, &doc_defs, &reference.name);
+            if let Some(def) = nearest_var_def(&doc.path, reference.line, &defs) {
+                out.push(DocumentLink {
+                    range: range_at(doc, reference.start, reference.end),
+                    target: def.path.clone(),
+                });
+                if out.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        if let (Some(project), Some(cache)) = (&project, cache) {
+            for file_ref in nav::file_refs(&doc.text, registry) {
+                if let Some(target) =
+                    nav::resolve_file_ref(project, &cache.structure, &doc.path, &file_ref)
+                {
+                    out.push(DocumentLink {
+                        range: range_at(doc, file_ref.start, file_ref.end),
+                        target,
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            for handler_ref in nav::handler_refs(&doc.text) {
+                if let Some(handler) =
+                    nav::find_handler(&cache.handlers, &doc.path, &handler_ref.name)
+                {
+                    out.push(DocumentLink {
+                        range: range_at(doc, handler_ref.start, handler_ref.end),
+                        target: handler.path.clone(),
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            for host_ref in nav::host_refs(&doc.text) {
+                if let Some(symbol) =
+                    nav::find_inventory_symbol(&cache.inventory, &doc.path, &host_ref.name)
+                {
+                    out.push(DocumentLink {
+                        range: range_at(doc, host_ref.start, host_ref.end),
+                        target: symbol.path.clone(),
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            for role_ref in nav::role_refs(&doc.text) {
+                if let Some(role) = nav::find_role(&cache.structure, &role_ref.name) {
+                    let target = role
+                        .tasks
+                        .first()
+                        .or(role.defaults.first())
+                        .or(role.vars.first())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            format!("{}/tasks/main.yml", role.path.trim_end_matches('/'))
+                        });
+                    out.push(DocumentLink {
+                        range: range_at(doc, role_ref.start, role_ref.end),
+                        target,
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+        }
+        for key in nav::module_call_keys(&doc.text, registry) {
+            if let Some(url) = module_docs_url(&key.key, registry) {
+                out.push(DocumentLink {
+                    range: range_at(doc, key.key_start, key.key_end),
+                    target: url,
+                });
+                if out.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        for value_ref in nav::plugin_value_refs(&doc.text) {
+            if let Some(url) =
+                plugin_docs_url(&value_ref.name, value_ref.kind.docs_suffix(), registry)
+            {
+                out.push(DocumentLink {
+                    range: range_at(doc, value_ref.start, value_ref.end),
+                    target: url,
+                });
+                if out.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        for collection in nav::collection_refs(&doc.text) {
+            if let Some(url) = collection_docs_url(&collection.name) {
+                out.push(DocumentLink {
+                    range: range_at(doc, collection.start, collection.end),
+                    target: url,
+                });
+                if out.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        for key in nav::module_default_keys(&doc.text) {
+            if let Some(url) = module_docs_url(&key.key, registry) {
+                out.push(DocumentLink {
+                    range: range_at(doc, key.key_start, key.key_end),
+                    target: url,
+                });
+                if out.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        for module_ref in nav::action_module_refs(&doc.text) {
+            if let Some(url) = module_docs_url(&module_ref.name, registry) {
+                out.push(DocumentLink {
+                    range: range_at(doc, module_ref.start, module_ref.end),
+                    target: url,
+                });
+                if out.len() >= 2000 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn document_highlights(&mut self, doc: &Document, at: Position) -> Vec<FeatureHighlight> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        let starts = line_starts(&doc.text);
+        let offset = util::offset(&doc.text, &starts, at);
+        let Some(name) = jinja::ref_at(&doc.text, offset)
+            .map(|r| r.name)
+            .or_else(|| util::word_at(&doc.text, at).map(|(_, _, w)| w))
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<FeatureHighlight> = document_defs(doc)
+            .into_iter()
+            .filter(|d| d.name == name)
+            .map(|d| FeatureHighlight {
+                range: range_at(doc, d.start, d.end),
+                kind: "write".into(),
+            })
+            .collect();
+        out.extend(
+            document_refs(doc)
+                .into_iter()
+                .filter(|r| r.name == name)
+                .map(|r| FeatureHighlight {
+                    range: range_at(doc, r.start, r.end),
+                    kind: "read".into(),
+                }),
+        );
+        out
+    }
+
+    fn folding(&mut self, doc: &Document) -> Vec<FoldRange> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        yaml_folds(&doc.text)
+    }
+
+    fn document_symbols(&mut self, doc: &Document) -> Vec<DocumentSymbol> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        if let Some(project) = host::project_of(&doc.path) {
+            let _ = self.ensure_cache(&project, false);
+        }
+        match self.cache.as_ref() {
+            Some(cache) => yaml_symbols(doc, &cache.modules),
+            None => yaml_symbols(doc, &modules::ModuleRegistry::new()),
+        }
+    }
+}
+
+impl DocumentIndexer for AnsiblePlugin {
+    fn index(&mut self, doc: &IndexDocument) -> Edges {
+        let mut edges = Edges::default();
+        if doc.text.trim_start().starts_with("$ANSIBLE_VAULT") {
+            return edges;
+        }
+        let document = Document {
+            path: doc.path.clone(),
+            language: "yaml".into(),
+            version: 0,
+            text: doc.text.clone(),
+        };
+        for def in document_defs(&document).into_iter().take(4096) {
+            edges.definitions.push(Anchor {
+                key: format!("ansible:var:{}", def.name),
+                range: Range::new(
+                    Position::new(def.line as u32, def.column),
+                    Position::new(def.line as u32, def.end_column),
+                ),
+            });
+        }
+        let starts = line_starts(&doc.text);
+        for reference in document_refs(&document).into_iter().take(4096) {
+            edges.references.push(Anchor {
+                key: format!("ansible:var:{}", reference.name),
+                range: util::range(&doc.text, &starts, reference.start, reference.end),
+            });
+        }
+        edges
+    }
+}
+
+impl Injections for AnsiblePlugin {
+    fn injections(&mut self, doc: &Document) -> Vec<Injection> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return Vec::new();
+        }
+        let spans = jinja::spans(&doc.text);
+        if doc.language.eq_ignore_ascii_case("jinja")
+            || doc.language.eq_ignore_ascii_case("jinja2")
+            || doc.language.eq_ignore_ascii_case("j2")
+        {
+            if spans.is_empty() {
+                return Vec::new();
+            }
+            let Some(language) = underlying_language(&doc.path, &doc.text) else {
+                return Vec::new();
+            };
+            return jinja::outside(&doc.text, &spans)
+                .into_iter()
+                .map(|(start, end)| Injection {
+                    range: range_at(doc, start, end),
+                    language: language.clone(),
+                })
+                .collect();
+        }
+        if relevant_language(&doc.language) {
+            let mut out: Vec<Injection> = spans
+                .iter()
+                .map(|span| Injection {
+                    range: range_at(doc, span.start, span.end),
+                    language: "jinja".into(),
+                })
+                .collect();
+            for (start, end) in yaml_scan::jinja_expression_ranges(&doc.text) {
+                if spans
+                    .iter()
+                    .any(|span| start < span.end && end > span.start)
+                {
+                    continue;
+                }
+                out.push(Injection {
+                    range: range_at(doc, start, end),
+                    language: "jinja".into(),
+                });
+            }
+            return out;
+        }
+        Vec::new()
+    }
+}
+
+impl DiagnosticsProvider for AnsiblePlugin {
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            if vault::is_vault(&doc.text)
+                && !doc.text.lines().next().unwrap_or("").contains("AES256")
+            {
+                return vec![
+                    Diagnostic::new(
+                        default_range(),
+                        Severity::Error,
+                        "unsupported Ansible Vault cipher (expected AES256)",
+                    )
+                    .code("vault-cipher"),
+                ];
+            }
+            return Vec::new();
+        }
+        if !relevant_language(&doc.language) {
+            return Vec::new();
+        }
+        let doc_defs = document_defs(doc);
+        let local: HashSet<String> = doc_defs.iter().map(|d| d.name.clone()).collect();
+        let index = self.index_for_path(&doc.path);
+        let mut out = Vec::new();
+        for reference in document_refs(doc) {
+            if local.contains(&reference.name) || vars::is_magic(&reference.name) {
+                continue;
+            }
+            if index.is_some_and(|i| !i.lookup(&reference.name).is_empty()) {
+                continue;
+            }
+            out.push(
+                Diagnostic::new(
+                    range_at(doc, reference.start, reference.end),
+                    Severity::Warning,
+                    format!("Undefined variable `{}`", reference.name),
+                )
+                .code("undefined-variable"),
+            );
+            if out.len() >= 200 {
+                break;
+            }
+        }
+        if out.len() < 200 {
+            out.extend(special_value_diagnostics(doc));
+            out.truncate(200);
+        }
+        let mut seen: HashSet<(String, usize)> = HashSet::new();
+        for def in &doc_defs {
+            if !seen.insert((def.name.clone(), def.line)) {
+                continue;
+            }
+            if doc_defs
+                .iter()
+                .filter(|d| d.name == def.name && d.line != def.line)
+                .count()
+                > 0
+            {
+                out.push(
+                    Diagnostic::new(
+                        Range::new(
+                            Position::new(def.line as u32, def.column),
+                            Position::new(def.line as u32, def.end_column),
+                        ),
+                        Severity::Warning,
+                        format!(
+                            "Variable `{}` is defined more than once in this file",
+                            def.name
+                        ),
+                    )
+                    .code("duplicate-variable"),
+                );
+            }
+        }
+        out
+    }
+}
+
+impl HoverProvider for AnsiblePlugin {
+    fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            return None;
+        }
+        let starts = line_starts(&doc.text);
+        let offset = util::offset(&doc.text, &starts, at);
+        if let Some(reference) = jinja::ref_at(&doc.text, offset) {
+            let doc_defs = document_defs(doc);
+            let index = self.index_for_path(&doc.path);
+            let defs = lookup_all(index, &doc_defs, &reference.name);
+            let markdown = if defs.is_empty() {
+                format!("**`{}`**\n\n_Undefined variable_", reference.name)
+            } else {
+                let mut md = format!("**Variable `{}`**\n\n", reference.name);
+                for def in defs.iter().take(10) {
+                    md.push_str(&format!("- {}:{}\n", def.path, def.line + 1));
+                }
+                md
+            };
+            return Some(Hover::new(markdown).range(range_at(doc, reference.start, reference.end)));
+        }
+        let (start, end, word) = util::dotted_word_at(&doc.text, at)?;
+        let project = host::project_of(&doc.path);
+        if let Some(project) = &project {
+            let _ = self.ensure_cache(project, false);
+        }
+        let (module_candidate, param_candidate, inside_module) = {
+            let builtins;
+            let registry = match self.cache.as_ref() {
+                Some(cache) => &cache.modules,
+                None => {
+                    builtins = modules::ModuleRegistry::new();
+                    &builtins
+                }
+            };
+            let module_candidate = if let Some(module) = registry.find(&word) {
+                Some(module.fqcn.clone())
+            } else if is_module_fqcn(&word)
+                || self
+                    .installed_modules
+                    .as_ref()
+                    .is_some_and(|installed| installed.contains(&word.to_ascii_lowercase()))
+            {
+                Some(word.clone())
+            } else {
+                None
+            };
+            let enclosing = enclosing_module(&doc.text, offset, registry);
+            let param_candidate = enclosing.as_ref().map(|(module, _, _)| module.fqcn.clone());
+            (module_candidate, param_candidate, enclosing.is_some())
+        };
+        if let Some(candidate) = module_candidate
+            && let Some(module) = self.resolve_module_doc(&candidate, project.as_ref(), true)
+        {
+            return Some(Hover::new(module.render()).range(range_at(doc, start, end)));
+        }
+        if let Some(candidate) = param_candidate
+            && let Some(module) = self.resolve_module_doc(&candidate, project.as_ref(), true)
+            && let Some(markdown) = module.render_param(&word)
+        {
+            return Some(Hover::new(markdown).range(range_at(doc, start, end)));
+        }
+        if !inside_module
+            && is_key_range(&doc.text, start, end)
+            && matches!(
+                yaml_scan::file_kind(&doc.path),
+                yaml_scan::FileKind::Playbook | yaml_scan::FileKind::Other
+            )
+            && let Some(keyword) = keywords::find(&word)
+        {
+            return Some(Hover::new(keyword.render()).range(range_at(doc, start, end)));
+        }
+        let doc_defs = document_defs(doc);
+        let index = self.index_for_path(&doc.path);
+        let defs = lookup_all(index, &doc_defs, &word);
+        if !defs.is_empty() {
+            let mut md = format!("**Variable `{word}`**\n\n");
+            for def in defs.iter().take(10) {
+                md.push_str(&format!(
+                    "- `{}` at {}:{}\n",
+                    def.source,
+                    def.path,
+                    def.line + 1
+                ));
+            }
+            return Some(Hover::new(md).range(range_at(doc, start, end)));
+        }
+        None
+    }
+}
+
+impl SemanticTokens for AnsiblePlugin {
+    fn semantic_tokens(&mut self, doc: &Document) -> Vec<SemanticToken> {
+        // (start, end, kind, modifiers, priority): higher priority wins on a shared range.
+        let mut raw: Vec<(usize, usize, TokenKind, Vec<TokenModifier>, u8)> = Vec::new();
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+            let mut offset = 0;
+            for (i, line) in doc.text.split('\n').enumerate() {
+                let start = offset;
+                let end = offset + line.len();
+                offset = end + 1;
+                if i == 0 && line.trim_start().starts_with("$ANSIBLE_VAULT") {
+                    raw.push((start, end, TokenKind::Keyword, vec![], 3));
+                } else if !line.trim().is_empty() {
+                    let lead = line.len() - line.trim_start().len();
+                    raw.push((start + lead, end, TokenKind::Number, vec![], 1));
+                }
+            }
+        } else {
+            // Variables defined and referenced by the document.
+            for def in document_defs(doc) {
+                raw.push((
+                    def.start,
+                    def.end,
+                    TokenKind::Variable,
+                    vec![TokenModifier::Definition],
+                    3,
+                ));
+            }
+            for reference in document_refs(doc) {
+                let modifiers = if vars::is_magic(&reference.name) {
+                    vec![TokenModifier::DefaultLibrary]
+                } else {
+                    vec![]
+                };
+                raw.push((
+                    reference.start,
+                    reference.end,
+                    TokenKind::Variable,
+                    modifiers,
+                    1,
+                ));
+            }
+            let jinja_kind = |class: jinja::TokenClass| match class {
+                jinja::TokenClass::Keyword => TokenKind::Keyword,
+                jinja::TokenClass::Operator => TokenKind::Operator,
+                jinja::TokenClass::String => TokenKind::String,
+                jinja::TokenClass::Number => TokenKind::Number,
+                jinja::TokenClass::Comment => TokenKind::Comment,
+                jinja::TokenClass::Filter => TokenKind::Function,
+            };
+            for span in jinja::spans(&doc.text) {
+                for token in jinja::block_tokens(&doc.text, span) {
+                    raw.push((token.start, token.end, jinja_kind(token.class), vec![], 2));
+                }
+            }
+            for (start, end) in yaml_scan::jinja_expression_ranges(&doc.text) {
+                for token in jinja::expression_tokens(&doc.text, start, end) {
+                    raw.push((token.start, token.end, jinja_kind(token.class), vec![], 2));
+                }
+            }
+
+            if let Some(project) = host::project_of(&doc.path) {
+                let _ = self.ensure_cache(&project, false);
+            }
+            let builtins;
+            let registry = match self.cache.as_ref() {
+                Some(cache) => &cache.modules,
+                None => {
+                    builtins = modules::ModuleRegistry::new();
+                    &builtins
+                }
+            };
+            // Task/play keywords, module names, their parameters, and keys of
+            // variable-defining modules.
+            let starts = line_starts(&doc.text);
+            let keys = yaml_scan::scan_keys(&doc.text);
+            let mut stack: Vec<(usize, Option<&modules::ModuleDoc>, &str)> = Vec::new();
+            for key in keys.iter().take(2000) {
+                let indent = key_column(&starts, key);
+                while stack
+                    .last()
+                    .is_some_and(|(parent_indent, _, _)| indent <= *parent_indent)
+                {
+                    stack.pop();
+                }
+                let enclosing = stack.iter().rev().find_map(|(_, module, _)| *module);
+                let in_data_mapping = stack
+                    .iter()
+                    .rev()
+                    .find_map(|(_, module, name)| module.is_none().then_some(*name))
+                    .is_some_and(|name| {
+                        matches!(
+                            name,
+                            "vars"
+                                | "vars_files"
+                                | "vars_prompt"
+                                | "environment"
+                                | "args"
+                                | "loop_control"
+                                | "module_defaults"
+                                | "defaults"
+                        )
+                    });
+                let mut module_here = None;
+                if let Some(module) = enclosing {
+                    if module.name == "set_fact" {
+                        raw.push((
+                            key.key_start,
+                            key.key_end,
+                            TokenKind::Variable,
+                            vec![TokenModifier::Definition],
+                            2,
+                        ));
+                    } else if module.param(&key.key).is_some() {
+                        raw.push((key.key_start, key.key_end, TokenKind::Property, vec![], 1));
+                    }
+                } else if !in_data_mapping && let Some(module) = registry.find(&key.key) {
+                    // Module names are painted yellow by the syntax-decorations
+                    // provider; a semantic Function token would override that
+                    // with the theme's function-call colour.
+                    module_here = Some(module);
+                } else if keywords::find(&key.key).is_some() {
+                    raw.push((key.key_start, key.key_end, TokenKind::Keyword, vec![], 1));
+                }
+                stack.push((indent, module_here, key.key.as_str()));
+            }
+
+            if doc.language.eq_ignore_ascii_case("ansible-inventory") {
+                let mut offset = 0;
+                for line in doc.text.split('\n') {
+                    let start = offset;
+                    let end = offset + line.len();
+                    offset = end + 1;
+                    let trimmed = line.trim_start();
+                    let lead = line.len() - trimmed.len();
+                    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                        raw.push((start + lead, end, TokenKind::Namespace, vec![], 2));
+                    } else if let Some(eq) = line.find('=') {
+                        raw.push((start + lead, start + eq, TokenKind::Property, vec![], 1));
+                    }
+                }
+            }
+        }
+
+        raw.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.4.cmp(&a.4)));
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        let mut kept: Vec<(usize, usize, TokenKind, Vec<TokenModifier>)> = Vec::new();
+        for (start, end, kind, modifiers, _) in raw {
+            if end <= start || !seen.insert((start, end)) {
+                continue;
+            }
+            if kept.len() >= 4000 {
+                break;
+            }
+            kept.push((start, end, kind, modifiers));
+        }
+        kept.sort_by_key(|(start, _, _, _)| *start);
+        kept.into_iter()
+            .map(|(start, end, kind, modifiers)| {
+                let mut token = SemanticToken::new(range_at(doc, start, end), kind);
+                for modifier in modifiers {
+                    token = token.modifier(modifier);
+                }
+                token
+            })
+            .collect()
+    }
+}
+
+impl SearchProvider for AnsiblePlugin {
+    fn search(
+        &mut self,
+        category: &str,
+        query: &str,
+        limit: u32,
+        ctx: &Invocation,
+    ) -> Result<SearchPage, Error> {
+        let query = query.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+        match category {
+            "ansible-modules" => {
+                if let Some(project) = ctx.project() {
+                    let _ = self.ensure_cache(&project, false);
+                }
+                let builtins;
+                let registry = match self.cache.as_ref() {
+                    Some(cache) => &cache.modules,
+                    None => {
+                        builtins = modules::ModuleRegistry::new();
+                        &builtins
+                    }
+                };
+                for module in registry.all() {
+                    if !query.is_empty()
+                        && !module.name.to_ascii_lowercase().contains(&query)
+                        && !module.fqcn.to_ascii_lowercase().contains(&query)
+                        && !module.summary.to_ascii_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    items.push(SearchItem {
+                        id: format!("module:{}", module.fqcn),
+                        title: module.fqcn.clone(),
+                        description: Some(module.summary.clone()),
+                        target: SearchTarget::Command {
+                            id: "ansible.module-doc".into(),
+                            arg: Some(module.fqcn.clone()),
+                        },
+                    });
+                }
+            }
+            "ansible-variables" => {
+                if let Some(project) = ctx.project()
+                    && self.ensure_cache(&project, false).is_ok()
+                    && let Some(cache) = &self.cache
+                {
+                    for name in cache.index.names() {
+                        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        if let Some(def) = cache.index.lookup(name).first() {
+                            items.push(SearchItem {
+                                id: format!("variable:{name}"),
+                                title: name.clone(),
+                                description: Some(vars::describe(def, &cache.root)),
+                                target: SearchTarget::Location(vars::location_for(def)),
+                            });
+                        }
+                    }
+                    items.sort_by(|a, b| a.title.cmp(&b.title));
+                }
+            }
+            "ansible-commands" => {
+                for (id, title) in COMMANDS {
+                    if !query.is_empty()
+                        && !title.to_ascii_lowercase().contains(&query)
+                        && !id.to_ascii_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    items.push(SearchItem {
+                        id: format!("command:{id}"),
+                        title: (*title).to_string(),
+                        description: Some((*id).to_string()),
+                        target: SearchTarget::Command {
+                            id: (*id).to_string(),
+                            arg: None,
+                        },
+                    });
+                }
+            }
+            "ansible-roles" => {
+                if let Some(project) = ctx.project()
+                    && self.ensure_cache(&project, false).is_ok()
+                    && let Some(cache) = &self.cache
+                {
+                    for role in &cache.structure.roles {
+                        if !query.is_empty() && !role.name.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        let path = role
+                            .tasks
+                            .first()
+                            .or(role.defaults.first())
+                            .cloned()
+                            .unwrap_or_else(|| format!("{}/tasks/main.yml", role.path));
+                        items.push(SearchItem {
+                            id: format!("role:{}", role.name),
+                            title: role.name.clone(),
+                            description: Some(util::display_path(&cache.root, &path)),
+                            target: SearchTarget::Location(Location {
+                                path,
+                                range: default_range(),
+                            }),
+                        });
+                    }
+                }
+            }
+            _ => return Ok(SearchPage::default()),
+        }
+        let has_more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        Ok(SearchPage { items, has_more })
+    }
+}
+
+impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
+    fn suggest(
+        &mut self,
+        _project: &str,
+        prefix: &str,
+        text: &str,
+    ) -> Vec<openidea_plugin::execution::RunAnythingItem> {
+        let tail = if let Some(rest) = text.strip_prefix(prefix) {
+            rest.trim_start().to_ascii_lowercase()
+        } else if prefix.starts_with(text) {
+            String::new()
+        } else {
+            return Vec::new();
+        };
+        let options = [
+            ("lint", "Run ansible-lint"),
+            ("structure", "Show the Ansible project structure"),
+            (
+                "vault encrypt",
+                "Encrypt the current file with Ansible Vault",
+            ),
+            ("vault decrypt", "Decrypt the current Ansible Vault file"),
+            ("vault edit", "Edit an Ansible Vault file"),
+            ("vault view", "View decrypted vault contents"),
+            ("doc", "Show module documentation"),
+            ("refresh", "Rebuild the variable index"),
+            ("inventory", "Show the inventory graph"),
+        ];
+        options
+            .iter()
+            .filter(|(command, _)| command.starts_with(&tail))
+            .map(|(command, detail)| {
+                let line = if *command == "doc" {
+                    format!("ansible {command} ")
+                } else {
+                    format!("ansible {command}")
+                };
+                openidea_plugin::execution::RunAnythingItem {
+                    label: format!("ansible {command}"),
+                    detail: Some((*detail).to_string()),
+                    line: Some(line),
+                }
+            })
+            .collect()
+    }
+
+    fn run(&mut self, project: &str, prefix: &str, line: &str) -> bool {
+        let rest = line.strip_prefix(prefix).unwrap_or(line).trim();
+        let Some(project) = host::invoking_project().or_else(|| host::project_of(project)) else {
+            return false;
+        };
+        let active_path = || -> Option<String> {
+            let editors = host::open_editors().ok()?;
+            editors
+                .iter()
+                .find(|e| e.active)
+                .or_else(|| editors.first())
+                .map(|e| e.path.clone())
+        };
+        let result: Result<(), Error> = match rest {
+            "lint" => self.lint_project(&project, None).map(|_| ()),
+            "structure" => self.ensure_cache(&project, true).and_then(|_| {
+                let tree = self
+                    .cache
+                    .as_ref()
+                    .map(|c| c.structure.tree())
+                    .unwrap_or_default();
+                let _ = host::output_clear("Ansible Structure");
+                let _ = host::output_append("Ansible Structure", &tree);
+                let _ = host::output_reveal("Ansible Structure");
+                Ok(())
+            }),
+            "refresh" => self.ensure_cache(&project, true),
+            "inventory" => project
+                .run_process("ansible-inventory", &["--graph".to_string()], None)
+                .map(|output| {
+                    let _ = host::output_clear("Ansible Inventory");
+                    let _ = host::output_append("Ansible Inventory", &output.stdout);
+                    let _ = host::output_reveal("Ansible Inventory");
+                }),
+            rest if rest == "doc" || rest.starts_with("doc ") => {
+                let name = rest.strip_prefix("doc").unwrap_or("").trim();
+                if name.is_empty() {
+                    return false;
+                }
+                self.ensure_cache(&project, false)
+                    .and_then(|_| self.module_doc_text(name, Some(&project)))
+                    .map(|text| {
+                        let _ = host::output_clear("Ansible Modules");
+                        let _ = host::output_append("Ansible Modules", &text);
+                        let _ = host::output_reveal("Ansible Modules");
+                    })
+            }
+            rest if rest.starts_with("vault ") => {
+                let action = match rest.strip_prefix("vault").unwrap_or("").trim() {
+                    "encrypt" => VaultAction::Encrypt,
+                    "decrypt" => VaultAction::Decrypt,
+                    "edit" => VaultAction::Edit,
+                    "view" => VaultAction::View,
+                    _ => return false,
+                };
+                let Some(path) = active_path() else {
+                    return true;
+                };
+                self.pending_vault = Some(PendingVault { action, path });
+                host::reveal_view("vault-password").map(|_| ())
+            }
+            _ => return false,
+        };
+        if let Err(error) = result {
+            let _ = host::notify(
+                openidea_plugin::NotificationLevel::Error,
+                "Ansible",
+                &error.to_string(),
+            );
+        }
+        true
+    }
+}
+
+impl SyntaxDecorations for AnsiblePlugin {
+    fn syntax_decorations(&mut self, request: &SyntaxDecorationRequest) -> Vec<SyntaxMark> {
+        let doc = &request.document;
+        if is_vault_language(&doc.language) || !relevant_language(&doc.language) {
+            return Vec::new();
+        }
+        let Some(project) = host::project_of(&doc.path) else {
+            return Vec::new();
+        };
+        let Ok(text) = project.read_file(&doc.path) else {
+            return Vec::new();
+        };
+        if vault::is_vault(&text) {
+            return Vec::new();
+        }
+        let _ = self.ensure_cache(&project, false);
+        let builtins;
+        let registry = match self.cache.as_ref() {
+            Some(cache) => &cache.modules,
+            None => {
+                builtins = modules::ModuleRegistry::new();
+                &builtins
+            }
+        };
+        let starts = line_starts(&text);
+        let keys = yaml_scan::scan_keys(&text);
+        let mut stack: Vec<(usize, bool, &str)> = Vec::new();
+        let mut marks = Vec::new();
+        let mut missing: Vec<openidea_plugin::StyledDecoration> = Vec::new();
+        for key in keys.iter().take(2000) {
+            let indent = key_column(&starts, key);
+            while stack
+                .last()
+                .is_some_and(|(parent_indent, _, _)| indent <= *parent_indent)
+            {
+                stack.pop();
+            }
+            let inside_module = stack.iter().rev().any(|(_, is_module, _)| *is_module);
+            let in_data_mapping = stack
+                .iter()
+                .rev()
+                .find_map(|(_, is_module, name)| (!*is_module).then_some(*name))
+                .is_some_and(|name| {
+                    matches!(
+                        name,
+                        "vars"
+                            | "vars_files"
+                            | "vars_prompt"
+                            | "environment"
+                            | "args"
+                            | "loop_control"
+                            | "module_defaults"
+                            | "defaults"
+                    )
+                });
+            let known_module = self.module_known(&key.key, registry);
+            let fqcn = is_module_fqcn(&key.key);
+            let is_module = !inside_module && !in_data_mapping && (known_module || fqcn);
+            if is_module {
+                let (dark, light) = if known_module {
+                    (MODULE_YELLOW_DARK, MODULE_YELLOW_LIGHT)
+                } else {
+                    (MODULE_MISSING_DARK, MODULE_MISSING_LIGHT)
+                };
+                let module_range = util::range(&text, &starts, key.key_start, key.key_end);
+                marks.push(SyntaxMark::colored(module_range.clone(), dark, light));
+                if let Some(colon) = key_colon_offset(&text, key) {
+                    marks.push(SyntaxMark::colored(
+                        util::range(&text, &starts, colon, colon + 1),
+                        dark,
+                        light,
+                    ));
+                }
+                if !known_module {
+                    missing.push(openidea_plugin::StyledDecoration {
+                        range: module_range,
+                        style: "error".into(),
+                        hover: Some(format!(
+                            "Unknown Ansible module `{}`. Install the collection or check the module name.",
+                            key.key
+                        )),
+                        after: None,
+                        markdown_hover: None,
+                        colors: None,
+                    });
+                }
+                if marks.len() >= 2000 {
+                    break;
+                }
+            }
+            stack.push((indent, is_module, key.key.as_str()));
+        }
+        let jinja_color = |class: jinja::TokenClass| match class {
+            jinja::TokenClass::Keyword => JINJA_KEYWORD,
+            jinja::TokenClass::Operator => JINJA_OPERATOR,
+            jinja::TokenClass::String => JINJA_STRING,
+            jinja::TokenClass::Number => JINJA_NUMBER,
+            jinja::TokenClass::Comment => JINJA_COMMENT,
+            jinja::TokenClass::Filter => JINJA_FILTER,
+        };
+        if !doc.language.eq_ignore_ascii_case("jinja")
+            && !doc.language.eq_ignore_ascii_case("jinja2")
+            && !doc.language.eq_ignore_ascii_case("j2")
+        {
+            let mut jinja_marks = |start: usize, end: usize, color: (&str, &str)| {
+                if marks.len() < 4000 {
+                    marks.push(SyntaxMark::colored(
+                        util::range(&text, &starts, start, end),
+                        color.0,
+                        color.1,
+                    ));
+                }
+            };
+            for span in jinja::spans(&text) {
+                for token in jinja::block_tokens(&text, span) {
+                    jinja_marks(token.start, token.end, jinja_color(token.class));
+                }
+            }
+            for (start, end) in yaml_scan::jinja_expression_ranges(&text) {
+                for token in jinja::expression_tokens(&text, start, end) {
+                    jinja_marks(token.start, token.end, jinja_color(token.class));
+                }
+            }
+            for reference in yaml_scan::references(&text) {
+                jinja_marks(reference.start, reference.end, JINJA_VARIABLE);
+            }
+            for def in jinja::analyze(&text).defs {
+                jinja_marks(def.start, def.end, JINJA_VARIABLE);
+            }
+        }
+        let _ = host::set_styled_decorations(&doc.path, "ansible-missing-modules", &missing);
+        marks
+    }
+}
+
+impl SyntaxProvider for AnsiblePlugin {
+    fn highlights(&mut self, language: &str, text: &str) -> Vec<Token> {
+        match language {
+            "ansible-vault" => vault_highlights(text),
+            "ansible-inventory" => inventory_highlights(text),
+            _ => Vec::new(),
+        }
+    }
+
+    fn outline(&mut self, language: &str, text: &str) -> Vec<Symbol> {
+        let mut out = Vec::new();
+        if language == "ansible-inventory" {
+            let mut offset = 0;
+            for line in text.split('\n') {
+                let start = offset;
+                let end = offset + line.len();
+                offset = end + 1;
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    out.push(Symbol {
+                        name: trimmed[1..trimmed.len() - 1].to_string(),
+                        detail: Some("group".into()),
+                        kind: SymbolKind::Namespace,
+                        range: start..end,
+                        name_range: start..end,
+                        parent: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn folding(&mut self, _language: &str, text: &str) -> Vec<Fold> {
+        yaml_folds(text)
+            .into_iter()
+            .map(|f| Fold {
+                start_line: f.start_line,
+                end_line: f.end_line,
+                kind: FoldKind::Region,
+            })
+            .collect()
+    }
+}
+
+register_plugin!(
+    AnsiblePlugin,
+    providers,
+    language_features,
+    indexing,
+    injections,
+    diagnostics,
+    hover,
+    semantic_tokens,
+    search,
+    run_anything,
+    syntax,
+    syntax_decorations,
+    views
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    fn editor(text: &str) -> Document {
+        Document {
+            path: "/p/site.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn definitions_are_found_across_group_vars() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/group_vars/all.yml", "web_port: 80\n");
+        mock.open_editor(
+            "/p/site.yml",
+            "yaml",
+            "- debug:\n    msg: \"{{ web_port }}\"\n",
+            &[],
+        );
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- debug:\n    msg: \"{{ web_port }}\"\n");
+        let locations = Providers::definition(&mut plugin, &doc, Position::new(1, 16));
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].path, "/p/group_vars/all.yml");
+        assert_eq!(locations[0].range.start.line, 0);
+    }
+
+    #[test]
+    fn diagnostics_flag_only_undefined_variables() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/group_vars/all.yml", "known: 1\n");
+        mock.open_editor(
+            "/p/site.yml",
+            "yaml",
+            "- debug:\n    msg: \"{{ known }} {{ missing }}\"\n",
+            &[],
+        );
+        let mut plugin = AnsiblePlugin::default();
+        mock.refresh_diagnostics(&mut plugin);
+        let diagnostics = mock.provider_diagnostics();
+        let messages: Vec<_> = diagnostics["/p/site.yml"]
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(messages, vec!["Undefined variable `missing`"]);
+    }
+
+    #[test]
+    fn jinja_blocks_are_injected_into_yaml() {
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- debug:\n    msg: \"{{ x }}\"\n");
+        let injections = Injections::injections(&mut plugin, &doc);
+        assert_eq!(injections.len(), 1);
+        assert_eq!(injections[0].language, "jinja");
+    }
+
+    #[test]
+    fn semantic_tokens_highlight_jinja_inside_yaml_strings() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- copy:\n    src: \"{{ myvar }}\"\n");
+        let tokens = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let starts = line_starts(&doc.text);
+        let kind_of = |needle: &str| {
+            tokens.iter().find_map(|t| {
+                let start = util::offset(&doc.text, &starts, t.range.start);
+                let end = util::offset(&doc.text, &starts, t.range.end);
+                (&doc.text[start..end] == needle).then_some(t.kind)
+            })
+        };
+        assert_eq!(kind_of("{{"), Some(TokenKind::Operator));
+        assert_eq!(kind_of("myvar"), Some(TokenKind::Variable));
+        assert_eq!(kind_of("}}"), Some(TokenKind::Operator));
+    }
+
+    #[test]
+    fn jinja_highlighting_covers_expressions_and_bare_when_conditions() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor(
+            "- debug:\n    msg: \"{{ foo | default('x') }}\"\n  when: foo is defined and bar > 2\n",
+        );
+        let injections = Injections::injections(&mut plugin, &doc);
+        assert_eq!(injections.len(), 2);
+        assert!(injections.iter().all(|i| i.language == "jinja"));
+        assert!(injections.iter().any(|i| i.range.start.line == 2));
+        let tokens = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let starts = line_starts(&doc.text);
+        let kind_of = |needle: &str| {
+            tokens.iter().find_map(|t| {
+                let start = util::offset(&doc.text, &starts, t.range.start);
+                let end = util::offset(&doc.text, &starts, t.range.end);
+                (&doc.text[start..end] == needle).then_some(t.kind)
+            })
+        };
+        assert_eq!(kind_of("default"), Some(TokenKind::Function));
+        assert_eq!(kind_of("'x'"), Some(TokenKind::String));
+        assert_eq!(kind_of("is"), Some(TokenKind::Keyword));
+        assert_eq!(kind_of("defined"), Some(TokenKind::Function));
+        assert_eq!(kind_of("and"), Some(TokenKind::Keyword));
+        assert_eq!(kind_of("2"), Some(TokenKind::Number));
+    }
+
+    #[test]
+    fn jinja_templates_inject_the_underlying_language() {
+        let mut plugin = AnsiblePlugin::default();
+        let doc = Document {
+            path: "/p/templates/site.yml.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: "name: demo\n{{ x }}\n".into(),
+        };
+        let injections = Injections::injections(&mut plugin, &doc);
+        assert!(injections.iter().any(|i| i.language == "yaml"));
+    }
+
+    #[test]
+    fn module_hover_renders_parameters() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- copy:\n    dest: /tmp/x\n");
+        let hover = HoverProvider::hover(&mut plugin, &doc, Position::new(0, 4)).unwrap();
+        assert!(hover.markdown.contains("Copy files"));
+    }
+
+    #[test]
+    fn completion_offers_module_parameters() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- copy:\n    \n");
+        let list = Providers::completion(&mut plugin, &doc, Position::new(1, 4), None);
+        assert!(list.iter().any(|i| i.label == "dest"));
+        assert!(
+            !list
+                .iter()
+                .any(|i| i.label == "src" && i.insert_text.is_empty())
+        );
+    }
+
+    #[test]
+    fn completion_offers_keywords_modules_and_parameter_help() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file(
+            "/p/collections/ansible_collections/acme/tools/plugins/modules/widget.py",
+            "DOCUMENTATION = r'''\nmodule: widget\nshort_description: Manage widgets\noptions:\n  state:\n    description: Desired state.\n    choices: [present, absent]\n    default: present\n    type: str\n'''\n",
+        );
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- \n");
+        let list = Providers::completion(&mut plugin, &doc, Position::new(0, 2), None);
+        assert!(
+            list.iter()
+                .any(|i| i.label == "name" && i.kind == Some(CompletionKind::Keyword))
+        );
+        assert!(list.iter().any(|i| {
+            i.label == "when"
+                && i.documentation
+                    .as_deref()
+                    .is_some_and(|d| d.contains("Conditional expression"))
+        }));
+        assert!(
+            list.iter()
+                .any(|i| i.label == "copy" && i.kind == Some(CompletionKind::Module))
+        );
+
+        let params_doc = editor("- acme.tools.widget:\n    state: \n");
+        let params = Providers::completion(&mut plugin, &params_doc, Position::new(1, 11), None);
+        assert!(params.iter().any(|i| i.label == "present"));
+        assert!(
+            params
+                .iter()
+                .all(|i| i.kind == Some(CompletionKind::EnumMember))
+        );
+    }
+
+    #[test]
+    fn parameter_completion_ignores_previous_tasks_and_filters_prefix() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- copy:\n    dest: /tmp/a\n- copy:\n    de\n");
+        let list = Providers::completion(&mut plugin, &doc, Position::new(3, 6), None);
+        assert!(list.iter().any(|i| i.label == "dest"));
+        assert!(list.iter().all(|i| i.label.starts_with("de")));
+        assert!(list.iter().any(|i| {
+            i.documentation
+                .as_deref()
+                .is_some_and(|d| d.contains("Required"))
+        }));
+    }
+
+    #[test]
+    fn keyword_hover_has_help_text() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- name: demo\n  when: true\n");
+        let hover = HoverProvider::hover(&mut plugin, &doc, Position::new(1, 3)).unwrap();
+        assert!(hover.markdown.contains("Conditional expression"));
+        assert!(hover.markdown.contains("Ansible task/play keyword"));
+    }
+
+    #[test]
+    fn syntax_decorations_color_module_names_and_colons_yellow() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/site.yml",
+            "- copy:\n    dest: /tmp/x\n  community.general.ufw:\n    state: enabled\n  ansible.builtin.template:\n    src: x\n  when: true\n",
+        );
+        let mut plugin = AnsiblePlugin::default();
+        let request = SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/p/site.yml".into(),
+                language: "yaml".into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let marks = SyntaxDecorations::syntax_decorations(&mut plugin, &request);
+        let mark_at = |line: u32, character: u32| {
+            marks.iter().find(|m| {
+                m.range.start.line == line
+                    && m.range.start.character == character
+                    && m.range.start.line == m.range.end.line
+            })
+        };
+        let name = mark_at(0, 2).unwrap();
+        assert_eq!(
+            (name.range.start.character, name.range.end.character),
+            (2, 6)
+        );
+        let colon = mark_at(0, 6).unwrap();
+        assert_eq!(
+            (colon.range.start.character, colon.range.end.character),
+            (6, 7)
+        );
+        let color = |m: &SyntaxMark| {
+            m.foreground
+                .as_ref()
+                .map(|f| (f.dark.clone(), f.light.clone()))
+        };
+        assert_eq!(
+            color(name),
+            Some((
+                MODULE_YELLOW_DARK.to_string(),
+                MODULE_YELLOW_LIGHT.to_string()
+            ))
+        );
+        assert_eq!(
+            color(colon),
+            Some((
+                MODULE_YELLOW_DARK.to_string(),
+                MODULE_YELLOW_LIGHT.to_string()
+            ))
+        );
+        let ufw = mark_at(2, 2).unwrap();
+        assert_eq!(
+            (ufw.range.start.character, ufw.range.end.character),
+            (2, 23)
+        );
+        assert_eq!(
+            color(ufw),
+            Some((
+                MODULE_MISSING_DARK.to_string(),
+                MODULE_MISSING_LIGHT.to_string()
+            ))
+        );
+        assert!(mark_at(2, 23).is_some(), "missing FQCN colon is red too");
+        let template = mark_at(4, 2).unwrap();
+        assert_eq!(
+            (template.range.start.character, template.range.end.character),
+            (2, 26)
+        );
+        assert_eq!(
+            color(template),
+            Some((
+                MODULE_YELLOW_DARK.to_string(),
+                MODULE_YELLOW_LIGHT.to_string()
+            ))
+        );
+        assert!(mark_at(4, 26).is_some(), "known FQCN colon is yellow too");
+        assert!(
+            mark_at(6, 2).is_none(),
+            "task keywords are not module calls"
+        );
+        let decorations = mock.styled_decorations();
+        let missing_decorations = decorations
+            .iter()
+            .find(|((set, path), _)| set == "ansible-missing-modules" && path == "/p/site.yml")
+            .map(|(_, items)| items)
+            .unwrap();
+        assert_eq!(missing_decorations.len(), 1);
+        assert_eq!(missing_decorations[0].style, "error");
+        assert_eq!(missing_decorations[0].range.start.line, 2);
+        assert_eq!(missing_decorations[0].range.start.character, 2);
+        assert_eq!(missing_decorations[0].range.end.character, 23);
+        assert!(
+            missing_decorations[0]
+                .hover
+                .as_deref()
+                .is_some_and(|h| h.contains("community.general.ufw"))
+        );
+    }
+
+    #[test]
+    fn installed_collection_modules_are_not_marked_missing() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "process:ansible-doc"]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/site.yml",
+            "- community.general.ufw:\n    state: enabled\n",
+        );
+        mock.on_process("ansible-doc", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: r#"{"community.general.ufw":"Manage firewall rules"}"#.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        plugin.activate(&Context::default()).unwrap();
+        let request = SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/p/site.yml".into(),
+                language: "yaml".into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let marks = SyntaxDecorations::syntax_decorations(&mut plugin, &request);
+        let name = marks
+            .iter()
+            .find(|m| m.range.start.line == 0 && m.range.start.character == 2)
+            .unwrap();
+        assert_eq!(
+            name.foreground.as_ref().map(|f| f.dark.as_str()),
+            Some(MODULE_YELLOW_DARK)
+        );
+        assert!(
+            mock.styled_decorations()
+                .values()
+                .all(|items| items.is_empty())
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_mark_keywords_modules_and_params() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- copy:\n    dest: /tmp/x\n  when: true\n");
+        let tokens = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let starts = line_starts(&doc.text);
+        let kind_at = |line: u32, character: u32| {
+            let offset = util::offset(&doc.text, &starts, Position::new(line, character));
+            tokens
+                .iter()
+                .find(|t| {
+                    let start = util::offset(&doc.text, &starts, t.range.start);
+                    let end = util::offset(&doc.text, &starts, t.range.end);
+                    start <= offset && offset < end
+                })
+                .map(|t| t.kind)
+        };
+        assert_eq!(kind_at(0, 3), None);
+        assert_eq!(kind_at(1, 5), Some(TokenKind::Property));
+        assert_eq!(kind_at(2, 3), Some(TokenKind::Keyword));
+    }
+
+    #[test]
+    fn document_links_cover_every_variable_reference() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/group_vars/all.yml", "web_port: 80\n");
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- debug:\n    msg: \"{{ web_port }} {{ web_port }}\"\n");
+        let links = LanguageFeatures::document_links(&mut plugin, &doc);
+        let var_links: Vec<_> = links
+            .iter()
+            .filter(|l| l.target == "/p/group_vars/all.yml")
+            .collect();
+        assert_eq!(var_links.len(), 2);
+        assert!(
+            links
+                .iter()
+                .any(|l| l.target.contains("template_module.html")
+                    || l.target.contains("debug_module.html"))
+        );
+    }
+
+    #[test]
+    fn navigation_handles_templates_handlers_and_module_docs() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/playbooks/roles/web/tasks/main.yml",
+            "- ansible.builtin.template:\n    src: app.j2\n  notify: Restart web\n",
+        );
+        mock.add_file("/p/playbooks/roles/web/templates/app.j2", "hi\n");
+        mock.add_file(
+            "/p/playbooks/roles/web/handlers/main.yml",
+            "- name: Restart web\n  ansible.builtin.systemd:\n    name: web\n",
+        );
+        let mut plugin = AnsiblePlugin::default();
+        let doc = Document {
+            path: "/p/playbooks/roles/web/tasks/main.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "- ansible.builtin.template:\n    src: app.j2\n  notify: Restart web\n".into(),
+        };
+        let file_loc = Providers::definition(&mut plugin, &doc, Position::new(1, 10));
+        assert_eq!(file_loc.len(), 1);
+        assert_eq!(file_loc[0].path, "/p/playbooks/roles/web/templates/app.j2");
+        let handler_loc = Providers::definition(&mut plugin, &doc, Position::new(2, 12));
+        assert_eq!(handler_loc.len(), 1);
+        assert_eq!(
+            handler_loc[0].path,
+            "/p/playbooks/roles/web/handlers/main.yml"
+        );
+        assert_eq!(handler_loc[0].range.start.line, 0);
+        let links = LanguageFeatures::document_links(&mut plugin, &doc);
+        assert!(links.iter().any(|l| {
+            l.range.start.line == 0
+                && l.target
+                    == "https://docs.ansible.com/ansible/latest/collections/ansible/builtin/template_module.html"
+        }));
+        assert!(links.iter().any(|l| {
+            l.range.start.line == 1 && l.target == "/p/playbooks/roles/web/templates/app.j2"
+        }));
+        assert!(links.iter().any(|l| {
+            l.range.start.line == 2 && l.target == "/p/playbooks/roles/web/handlers/main.yml"
+        }));
+    }
+
+    #[test]
+    fn special_values_validate_and_link() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor(
+            "- hosts: all\n  vars:\n    become_method: sudu\n    connection: ssh\n    become: maybe\n  collections:\n    - badname\n    - community.general\n",
+        );
+        let diagnostics = DiagnosticsProvider::diagnostics(&mut plugin, &doc);
+        let codes: Vec<_> = diagnostics
+            .iter()
+            .filter_map(|d| d.code.as_deref())
+            .collect();
+        assert!(codes.contains(&"unknown-ansible-plugin"));
+        assert!(codes.contains(&"invalid-boolean"));
+        assert!(codes.contains(&"invalid-collection-name"));
+        let links = LanguageFeatures::document_links(&mut plugin, &doc);
+        assert!(links.iter().any(|l| {
+            l.range.start.line == 3 && l.target.ends_with("/ansible/builtin/ssh_connection.html")
+        }));
+        assert!(links.iter().any(|l| {
+            l.range.start.line == 7
+                && l.target
+                    == "https://docs.ansible.com/ansible/latest/collections/community/general/index.html"
+        }));
+    }
+
+    #[test]
+    fn module_docs_prefer_installed_ansible_over_hardcoded_catalogue() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "process:ansible-doc"]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.on_process("ansible-doc", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: r#"{"ansible.builtin.copy":{"doc":{"module":"ansible.builtin.copy","short_description":"Current installed copy docs","description":["Fresh description."],"options":{"dest":{"description":"Fresh destination.","required":true,"type":"path"}}}}}"#.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        let project = host::project_of("/p").unwrap();
+        let text = plugin.module_doc_text("copy", Some(&project)).unwrap();
+        assert!(text.contains("Current installed copy docs"));
+        assert!(text.contains("Fresh destination"));
+        assert!(!text.contains("Copy files to remote locations"));
+    }
+
+    #[test]
+    fn plugin_fqcn_values_link_to_their_plugin_docs() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor("- hosts: all\n  vars:\n    become_method: ansible.builtin.su\n");
+        let links = LanguageFeatures::document_links(&mut plugin, &doc);
+        assert!(links.iter().any(|link| {
+            link.range.start.line == 2
+                && link.target
+                    == "https://docs.ansible.com/ansible/latest/collections/ansible/builtin/su_become.html"
+        }));
+    }
+
+    #[test]
+    fn navigation_handles_inventory_hosts_and_roles() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/playbooks/hosts.yml",
+            "all:\n  hosts:\n    arm-runner:\n",
+        );
+        mock.add_file(
+            "/p/playbooks/runners.yml",
+            "- hosts:\n    - all\n  roles:\n    - web\n",
+        );
+        mock.add_file("/p/playbooks/roles/web/tasks/main.yml", "- debug:\n");
+        let mut plugin = AnsiblePlugin::default();
+        let doc = Document {
+            path: "/p/playbooks/runners.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "- hosts:\n    - all\n  roles:\n    - web\n".into(),
+        };
+        let host_loc = Providers::definition(&mut plugin, &doc, Position::new(1, 7));
+        assert_eq!(host_loc.len(), 1);
+        assert_eq!(host_loc[0].path, "/p/playbooks/hosts.yml");
+        assert_eq!(host_loc[0].range.start.line, 0);
+        let role_loc = Providers::definition(&mut plugin, &doc, Position::new(3, 7));
+        assert_eq!(role_loc.len(), 1);
+        assert_eq!(role_loc[0].path, "/p/playbooks/roles/web/tasks/main.yml");
+        let links = LanguageFeatures::document_links(&mut plugin, &doc);
+        assert!(
+            links
+                .iter()
+                .any(|l| { l.range.start.line == 1 && l.target == "/p/playbooks/hosts.yml" })
+        );
+        assert!(links.iter().any(|l| {
+            l.range.start.line == 3 && l.target == "/p/playbooks/roles/web/tasks/main.yml"
+        }));
+    }
+
+    #[test]
+    fn definition_prefers_the_nearest_variable_declaration() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/playbooks/group_vars/all.yml", "web_port: 80\n");
+        mock.add_file(
+            "/p/playbooks/roles/web/defaults/main.yml",
+            "web_port: 8080\n",
+        );
+        mock.add_file(
+            "/p/playbooks/roles/web/tasks/main.yml",
+            "- debug:\n    msg: \"{{ web_port }}\"\n",
+        );
+        let mut plugin = AnsiblePlugin::default();
+        let doc = Document {
+            path: "/p/playbooks/roles/web/tasks/main.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "- debug:\n    msg: \"{{ web_port }}\"\n".into(),
+        };
+        let locs = Providers::definition(&mut plugin, &doc, Position::new(1, 16));
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "/p/playbooks/roles/web/defaults/main.yml");
+    }
+
+    #[test]
+    fn document_indexer_exposes_variable_usages() {
+        let mut plugin = AnsiblePlugin::default();
+        let doc = IndexDocument {
+            path: "/p/site.yml".into(),
+            text: "vars:\n  web_port: 80\ntasks:\n  - debug:\n      msg: \"{{ web_port }}\"\n"
+                .into(),
+            symbols: Vec::new(),
+        };
+        let edges = DocumentIndexer::index(&mut plugin, &doc);
+        assert!(
+            edges
+                .definitions
+                .iter()
+                .any(|a| { a.key == "ansible:var:web_port" && a.range.start.line == 1 })
+        );
+        assert!(
+            edges
+                .references
+                .iter()
+                .any(|a| { a.key == "ansible:var:web_port" && a.range.start.line == 4 })
+        );
+    }
+
+    #[test]
+    fn run_anything_suggests_for_partial_prefix_and_runs_doc() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        let mut plugin = AnsiblePlugin::default();
+        let partial = mock.run_anything_suggest(&mut plugin, "ansible", "ans");
+        assert!(!partial.is_empty());
+        assert!(mock.run_anything_run(&mut plugin, "ansible", "ansible doc copy"));
+    }
+
+    #[test]
+    fn vault_command_encrypts_and_decrypts() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/secret.yml", "password: hunter2\n");
+        mock.select_paths(&["/p/secret.yml"]);
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        plugin
+            .run_command("ansible.vault.encrypt", &ctx, None)
+            .unwrap();
+        Views::handle(
+            &mut plugin,
+            "vault-password",
+            ViewEvent::Message(r#"{"password":"pw"}"#.into()),
+            &ctx,
+        )
+        .unwrap();
+        let encrypted = host::project_of("/p/secret.yml")
+            .unwrap()
+            .read_file("/p/secret.yml")
+            .unwrap();
+        assert!(vault::is_vault(&encrypted));
+        mock.answer_next_prompt(Some(&[]));
+        plugin
+            .run_command("ansible.vault.decrypt", &ctx, None)
+            .unwrap();
+        Views::handle(
+            &mut plugin,
+            "vault-password",
+            ViewEvent::Message(r#"{"password":"pw"}"#.into()),
+            &ctx,
+        )
+        .unwrap();
+        let plain = host::project_of("/p/secret.yml")
+            .unwrap()
+            .read_file("/p/secret.yml")
+            .unwrap();
+        assert_eq!(plain, "password: hunter2\n");
+    }
+}

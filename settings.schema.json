@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "ansible.lint.executable": {
+      "type": "string",
+      "default": "ansible-lint",
+      "description": "The ansible-lint executable used by the lint command."
+    },
+    "ansible.index.maxFiles": {
+      "type": "integer",
+      "default": 2000,
+      "minimum": 10,
+      "description": "Maximum number of project files scanned when building the variable index."
+    }
+  }
+}

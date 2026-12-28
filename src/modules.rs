@@ -1,0 +1,1386 @@
+//! Documentation for Ansible modules and their parameters.
+//!
+//! The most common built-in and popular collection modules carry a compact
+//! description here so the IDE works offline. Modules of collections in the
+//! open project are read from their Python `DOCUMENTATION` block, and
+//! `ansible-doc` is used by the module-documentation command when available.
+
+use crate::yaml_scan;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Module {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub description: &'static str,
+    /// (name, description, required)
+    pub params: &'static [(&'static str, &'static str, bool)],
+}
+
+/// One documented module parameter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParamDoc {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+    pub ty: String,
+    pub default: Option<String>,
+    pub choices: Vec<String>,
+}
+
+/// A module known to the editor: built in, shipped by a collection, or a
+/// local `library/` module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleDoc {
+    pub name: String,
+    pub fqcn: String,
+    pub summary: String,
+    pub description: String,
+    pub params: Vec<ParamDoc>,
+    /// File the documentation came from, for collection/local modules.
+    pub source: Option<String>,
+}
+
+/// The modules of one project: built-ins plus discovered collection modules.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleRegistry {
+    docs: Vec<ModuleDoc>,
+}
+
+pub static MODULES: &[Module] = &[
+    Module {
+        name: "copy",
+        summary: "Copy files to remote locations",
+        description: "Copies a file from the controller to the managed host, or writes inline `content`.",
+        params: &[
+            ("src", "Local path of the file to copy.", false),
+            ("dest", "Remote absolute path (or directory).", true),
+            ("content", "Inline content instead of `src`.", false),
+            ("mode", "Permissions, e.g. `0644` or `u=rw,g=r`.", false),
+            ("owner", "Owner of the file.", false),
+            ("group", "Group of the file.", false),
+            ("backup", "Create a backup before overwriting.", false),
+            ("remote_src", "`src` is on the managed host.", false),
+            (
+                "validate",
+                "Command used to validate the file before moving it.",
+                false,
+            ),
+        ],
+    },
+    Module {
+        name: "file",
+        summary: "Manage files and file properties",
+        description: "Sets attributes of files, symlinks and directories, or removes them.",
+        params: &[
+            ("path", "Path to the file.", true),
+            (
+                "state",
+                "`file`, `directory`, `link`, `hard`, `touch` or `absent`.",
+                false,
+            ),
+            ("mode", "Permissions.", false),
+            ("owner", "Owner.", false),
+            ("group", "Group.", false),
+            ("src", "Source for `state=link`/`hard`.", false),
+            ("recurse", "Recurse into directories.", false),
+            ("force", "Force link creation.", false),
+            ("backup", "Back up an existing file.", false),
+        ],
+    },
+    Module {
+        name: "template",
+        summary: "Template a file out to a target host",
+        description: "Renders a Jinja2 template and copies the result to the managed host.",
+        params: &[
+            ("src", "Local Jinja2 template.", true),
+            ("dest", "Remote path.", true),
+            ("mode", "Permissions.", false),
+            ("owner", "Owner.", false),
+            ("group", "Group.", false),
+            ("backup", "Back up the destination.", false),
+            ("validate", "Validation command.", false),
+            ("variable_start_string", "Override `{{`.", false),
+            ("variable_end_string", "Override `}}`.", false),
+        ],
+    },
+    Module {
+        name: "command",
+        summary: "Execute commands on targets",
+        description: "Runs a command on the managed host; no shell expansion.",
+        params: &[
+            ("cmd", "Command to run.", false),
+            ("argv", "Command as a list.", false),
+            ("chdir", "Change into this directory first.", false),
+            ("creates", "Skip if this path exists.", false),
+            ("removes", "Only run if this path exists.", false),
+            ("executable", "Shell/executable to use.", false),
+            ("stdin", "Data passed to stdin.", false),
+            ("warn", "Enable task warnings.", false),
+        ],
+    },
+    Module {
+        name: "shell",
+        summary: "Execute shell commands on targets",
+        description: "Runs a command through `/bin/sh`, allowing redirection and pipes.",
+        params: &[
+            ("cmd", "Shell command.", false),
+            ("chdir", "Working directory.", false),
+            ("creates", "Skip if this path exists.", false),
+            ("removes", "Only run if this path exists.", false),
+            ("executable", "Shell to use.", false),
+            ("stdin", "Data passed to stdin.", false),
+        ],
+    },
+    Module {
+        name: "package",
+        summary: "Generic package manager",
+        description: "Installs or removes packages with the target's package manager.",
+        params: &[
+            ("name", "Package name(s).", true),
+            ("state", "`present`, `absent`, `latest`.", false),
+            ("use", "Package manager to use.", false),
+            ("enablerepo", "Repositories to enable.", false),
+            ("disablerepo", "Repositories to disable.", false),
+        ],
+    },
+    Module {
+        name: "apt",
+        summary: "Manages apt-packages",
+        description: "Manages Debian/Ubuntu packages.",
+        params: &[
+            ("name", "Package name(s).", false),
+            (
+                "state",
+                "`present`, `absent`, `latest`, `build-dep`.",
+                false,
+            ),
+            ("update_cache", "Run `apt-get update` first.", false),
+            (
+                "cache_valid_time",
+                "Skip update when the cache is younger.",
+                false,
+            ),
+            ("purge", "Purge config files when removing.", false),
+            ("autoremove", "Remove unused dependencies.", false),
+            ("deb", "Path to a .deb file.", false),
+        ],
+    },
+    Module {
+        name: "dnf",
+        summary: "Manages packages with dnf",
+        description: "Manages RPM packages on Fedora/RHEL.",
+        params: &[
+            ("name", "Package name(s).", false),
+            ("state", "`present`, `absent`, `latest`.", false),
+            ("enablerepo", "Repositories to enable.", false),
+            ("disablerepo", "Repositories to disable.", false),
+            ("update_cache", "Update the metadata cache.", false),
+        ],
+    },
+    Module {
+        name: "yum",
+        summary: "Manages packages with yum",
+        description: "Manages RPM packages (yum).",
+        params: &[
+            ("name", "Package name(s).", false),
+            ("state", "`present`, `absent`, `latest`.", false),
+            ("enablerepo", "Repositories to enable.", false),
+            ("disablerepo", "Repositories to disable.", false),
+            ("update_cache", "Update the metadata cache.", false),
+        ],
+    },
+    Module {
+        name: "service",
+        summary: "Manage services",
+        description: "Starts, stops and enables services.",
+        params: &[
+            ("name", "Service name.", true),
+            (
+                "state",
+                "`started`, `stopped`, `restarted`, `reloaded`.",
+                false,
+            ),
+            ("enabled", "Enable at boot.", false),
+            (
+                "pattern",
+                "Status pattern when the init script is broken.",
+                false,
+            ),
+            ("arguments", "Extra arguments.", false),
+            ("daemon_reload", "Reload systemd before acting.", false),
+        ],
+    },
+    Module {
+        name: "systemd",
+        summary: "Manage systemd units",
+        description: "Manages systemd services, timers and other units.",
+        params: &[
+            ("name", "Unit name.", true),
+            (
+                "state",
+                "`started`, `stopped`, `restarted`, `reloaded`.",
+                false,
+            ),
+            ("enabled", "Enable at boot.", false),
+            ("daemon_reload", "Run `systemctl daemon-reload`.", false),
+            ("masked", "Mask or unmask the unit.", false),
+        ],
+    },
+    Module {
+        name: "user",
+        summary: "Manage user accounts",
+        description: "Creates, modifies and removes user accounts.",
+        params: &[
+            ("name", "User name.", true),
+            ("state", "`present` or `absent`.", false),
+            ("groups", "Supplementary groups.", false),
+            ("append", "Append groups instead of replacing.", false),
+            ("shell", "Login shell.", false),
+            ("home", "Home directory.", false),
+            ("uid", "User id.", false),
+            ("gid", "Primary group.", false),
+            ("password", "Hashed password.", false),
+            ("generate_ssh_key", "Create an SSH key.", false),
+        ],
+    },
+    Module {
+        name: "group",
+        summary: "Manage groups",
+        description: "Creates, modifies and removes groups.",
+        params: &[
+            ("name", "Group name.", true),
+            ("state", "`present` or `absent`.", false),
+            ("gid", "Group id.", false),
+            ("system", "Create a system group.", false),
+        ],
+    },
+    Module {
+        name: "lineinfile",
+        summary: "Manage lines in text files",
+        description: "Ensures a line is present in or absent from a file.",
+        params: &[
+            ("path", "File to edit.", true),
+            ("line", "Line to ensure.", false),
+            ("regexp", "Regexp to replace.", false),
+            ("state", "`present` or `absent`.", false),
+            ("insertafter", "Insert after this regexp/EOF.", false),
+            ("insertbefore", "Insert before this regexp/BOF.", false),
+            ("create", "Create the file when missing.", false),
+            ("backup", "Back up the file.", false),
+            ("mode", "Permissions of a created file.", false),
+        ],
+    },
+    Module {
+        name: "blockinfile",
+        summary: "Insert/update/remove a block of lines",
+        description: "Manages a marked block of text in a file.",
+        params: &[
+            ("path", "File to edit.", true),
+            ("block", "Block content.", false),
+            ("marker", "Marker line template.", false),
+            ("state", "`present` or `absent`.", false),
+            ("insertafter", "Where to insert the block.", false),
+            ("create", "Create the file when missing.", false),
+            ("backup", "Back up the file.", false),
+        ],
+    },
+    Module {
+        name: "git",
+        summary: "Deploy software (or files) from git",
+        description: "Checks out a git repository.",
+        params: &[
+            ("repo", "Repository URL.", true),
+            ("dest", "Checkout path.", true),
+            ("version", "Branch, tag or commit.", false),
+            ("update", "Update an existing checkout.", false),
+            ("force", "Discard local changes.", false),
+            ("depth", "Shallow clone depth.", false),
+            ("clone", "Clone when absent.", false),
+        ],
+    },
+    Module {
+        name: "uri",
+        summary: "Interacts with web services",
+        description: "Sends HTTP requests.",
+        params: &[
+            ("url", "Request URL.", true),
+            ("method", "HTTP method.", false),
+            ("body", "Request body.", false),
+            ("body_format", "`json`, `form-urlencoded`, `raw`.", false),
+            ("headers", "Request headers (mapping).", false),
+            ("status_code", "Accepted status codes.", false),
+            ("return_content", "Return the body.", false),
+            ("validate_certs", "Validate TLS certificates.", false),
+        ],
+    },
+    Module {
+        name: "get_url",
+        summary: "Download files from HTTP/FTP",
+        description: "Downloads a file from the network.",
+        params: &[
+            ("url", "Source URL.", true),
+            ("dest", "Destination path.", true),
+            ("mode", "Permissions.", false),
+            ("checksum", "Checksum, e.g. `sha256:...`.", false),
+            ("force", "Download even when present.", false),
+            ("timeout", "Timeout in seconds.", false),
+            ("headers", "Request headers.", false),
+        ],
+    },
+    Module {
+        name: "unarchive",
+        summary: "Unpack an archive",
+        description: "Extracts an archive on the managed host.",
+        params: &[
+            ("src", "Archive path.", true),
+            ("dest", "Destination directory.", true),
+            ("remote_src", "Archive is on the managed host.", false),
+            ("creates", "Skip when this path exists.", false),
+            ("mode", "Permissions.", false),
+            ("owner", "Owner.", false),
+        ],
+    },
+    Module {
+        name: "archive",
+        summary: "Create an archive",
+        description: "Compresses files into an archive.",
+        params: &[
+            ("path", "Files/directories to archive.", true),
+            ("dest", "Archive path.", true),
+            ("format", "`gz`, `bz2`, `xz`, `zip`, `tar`.", false),
+            ("exclude_path", "Paths to exclude.", false),
+        ],
+    },
+    Module {
+        name: "synchronize",
+        summary: "A wrapper around rsync",
+        description: "Synchronizes files with rsync.",
+        params: &[
+            ("src", "Source path.", true),
+            ("dest", "Destination path.", true),
+            ("mode", "`push` or `pull`.", false),
+            ("delete", "Delete extraneous files.", false),
+            ("rsync_opts", "Extra rsync options.", false),
+        ],
+    },
+    Module {
+        name: "debug",
+        summary: "Print statements during execution",
+        description: "Shows a message or a variable value.",
+        params: &[
+            ("msg", "Message to print.", false),
+            ("var", "Variable to print.", false),
+            ("verbosity", "Only print at this verbosity.", false),
+        ],
+    },
+    Module {
+        name: "set_fact",
+        summary: "Set host facts from a task",
+        description: "Defines variables for the current host. Keys below the module are the variable names.",
+        params: &[
+            ("key_value", "Any key: value pairs become variables.", false),
+            ("cacheable", "Store in the fact cache.", false),
+        ],
+    },
+    Module {
+        name: "include_tasks",
+        summary: "Dynamically include a task list",
+        description: "Includes a task file at runtime.",
+        params: &[
+            ("file", "Task file to include.", true),
+            ("apply", "Keywords applied to included tasks.", false),
+        ],
+    },
+    Module {
+        name: "import_tasks",
+        summary: "Statically import a task list",
+        description: "Imports a task file at parse time.",
+        params: &[
+            ("file", "Task file to import.", true),
+            ("apply", "Keywords applied to imported tasks.", false),
+        ],
+    },
+    Module {
+        name: "include_role",
+        summary: "Load and execute a role",
+        description: "Includes a role at runtime.",
+        params: &[
+            ("name", "Role name.", true),
+            ("tasks_from", "Task file to run.", false),
+            ("vars_from", "Vars file to load.", false),
+            ("defaults_from", "Defaults file to load.", false),
+            ("apply", "Keywords applied to the role.", false),
+        ],
+    },
+    Module {
+        name: "import_role",
+        summary: "Import a role statically",
+        description: "Imports a role at parse time.",
+        params: &[
+            ("name", "Role name.", true),
+            ("tasks_from", "Task file.", false),
+            ("vars_from", "Vars file.", false),
+            ("defaults_from", "Defaults file.", false),
+        ],
+    },
+    Module {
+        name: "include_vars",
+        summary: "Load variables from files",
+        description: "Loads variables from YAML/JSON files at runtime.",
+        params: &[
+            ("file", "File to load.", false),
+            ("dir", "Directory to load.", false),
+            ("name", "Name under which to store a mapping.", false),
+            ("depth", "Recursion depth.", false),
+            ("extensions", "File extensions to load.", false),
+        ],
+    },
+    Module {
+        name: "assert",
+        summary: "Assert given expressions are true",
+        description: "Fails when a condition is false.",
+        params: &[
+            ("that", "Conditions (list or string).", true),
+            ("msg", "Message on failure.", false),
+            ("fail_msg", "Failure message.", false),
+            ("success_msg", "Success message.", false),
+            ("quiet", "No success message.", false),
+        ],
+    },
+    Module {
+        name: "fail",
+        summary: "Fail with a custom message",
+        description: "Aborts the play with a message.",
+        params: &[("msg", "Failure message.", true)],
+    },
+    Module {
+        name: "wait_for",
+        summary: "Wait for a condition",
+        description: "Waits for a port, file or connection.",
+        params: &[
+            ("path", "Wait for this file.", false),
+            ("port", "Wait for this port.", false),
+            ("host", "Host to check.", false),
+            ("timeout", "Timeout in seconds.", false),
+            (
+                "state",
+                "`started`, `stopped`, `present`, `absent`, `drained`.",
+                false,
+            ),
+            ("delay", "Initial delay.", false),
+        ],
+    },
+    Module {
+        name: "stat",
+        summary: "Retrieve file or filesystem status",
+        description: "Returns information about a path.",
+        params: &[
+            ("path", "Path to inspect.", true),
+            ("get_checksum", "Compute a checksum.", false),
+            ("follow", "Follow symlinks.", false),
+        ],
+    },
+    Module {
+        name: "slurp",
+        summary: "Slurps a file from remote nodes",
+        description: "Reads a remote file as base64.",
+        params: &[("src", "Remote file.", true)],
+    },
+    Module {
+        name: "find",
+        summary: "Return a list of files based on criteria",
+        description: "Finds files under paths.",
+        params: &[
+            ("paths", "Paths to search.", true),
+            ("patterns", "Filename patterns.", false),
+            ("recurse", "Recurse.", false),
+            ("file_type", "`file`, `directory`, `link`.", false),
+            ("age", "Age filter.", false),
+            ("size", "Size filter.", false),
+        ],
+    },
+    Module {
+        name: "fetch",
+        summary: "Fetch files from remote nodes",
+        description: "Copies a remote file to the controller.",
+        params: &[
+            ("src", "Remote file.", true),
+            ("dest", "Local destination.", true),
+            ("flat", "Store without host directories.", false),
+        ],
+    },
+    Module {
+        name: "mount",
+        summary: "Control active and configured mounts",
+        description: "Manages mount points and `/etc/fstab`.",
+        params: &[
+            ("path", "Mount point.", true),
+            ("src", "Device.", false),
+            ("fstype", "Filesystem type.", false),
+            (
+                "state",
+                "`mounted`, `unmounted`, `present`, `absent`, `ephemeral`.",
+                false,
+            ),
+            ("opts", "Mount options.", false),
+            ("dump", "Dump value.", false),
+            ("passno", "fsck order.", false),
+        ],
+    },
+    Module {
+        name: "cron",
+        summary: "Manage cron.d and crontab entries",
+        description: "Creates or removes cron jobs.",
+        params: &[
+            ("name", "Job name.", true),
+            ("job", "Command.", false),
+            ("minute", "Minute.", false),
+            ("hour", "Hour.", false),
+            ("day", "Day.", false),
+            ("month", "Month.", false),
+            ("weekday", "Weekday.", false),
+            ("state", "`present` or `absent`.", false),
+            ("user", "Crontab owner.", false),
+        ],
+    },
+    Module {
+        name: "hostname",
+        summary: "Manage hostname",
+        description: "Sets the system hostname.",
+        params: &[("name", "Hostname.", true), ("use", "Strategy.", false)],
+    },
+    Module {
+        name: "reboot",
+        summary: "Reboot a machine",
+        description: "Reboots and waits for it to come back.",
+        params: &[
+            ("reboot_timeout", "How long to wait.", false),
+            ("connect_timeout", "Connection timeout.", false),
+            ("test_command", "Command to test readiness.", false),
+        ],
+    },
+    Module {
+        name: "ping",
+        summary: "Try to connect to host",
+        description: "Checks connectivity and returns `pong`.",
+        params: &[("data", "Returned data.", false)],
+    },
+    Module {
+        name: "setup",
+        summary: "Gathers facts about remote hosts",
+        description: "Collects facts.",
+        params: &[
+            ("gather_subset", "Fact subsets.", false),
+            ("filter", "Fact filter.", false),
+        ],
+    },
+    Module {
+        name: "meta",
+        summary: "Execute Ansible actions",
+        description: "Special actions such as flushing handlers.",
+        params: &[
+            ("flush_handlers", "Run pending handlers.", false),
+            ("refresh_inventory", "Reload inventory.", false),
+            ("clear_facts", "Clear gathered facts.", false),
+            ("end_play", "End the play.", false),
+        ],
+    },
+    Module {
+        name: "pause",
+        summary: "Pause a playbook",
+        description: "Waits for a timeout or user input.",
+        params: &[
+            ("seconds", "Wait time.", false),
+            ("prompt", "Prompt text.", false),
+        ],
+    },
+    Module {
+        name: "add_host",
+        summary: "Add a host (and group) to inventory",
+        description: "Adds hosts during a play.",
+        params: &[
+            ("name", "Hostname/address.", true),
+            ("groups", "Groups.", false),
+            ("ansible_host", "Connection address.", false),
+            ("ansible_user", "Connection user.", false),
+        ],
+    },
+    Module {
+        name: "group_by",
+        summary: "Create Ansible groups based on facts",
+        description: "Creates groups from a key.",
+        params: &[
+            ("key", "Group key expression.", true),
+            ("parents", "Parent groups.", false),
+        ],
+    },
+    Module {
+        name: "wait_for_connection",
+        summary: "Wait until the remote system is reachable",
+        description: "Waits for a connection after reboot.",
+        params: &[
+            ("timeout", "Timeout.", false),
+            ("delay", "Initial delay.", false),
+            ("sleep", "Delay between attempts.", false),
+        ],
+    },
+    Module {
+        name: "gather_facts",
+        summary: "Gathers facts about remote hosts",
+        description: "Runs the setup module for a host.",
+        params: &[
+            ("gather_subset", "Fact subsets.", false),
+            ("parallel", "Gather in parallel.", false),
+        ],
+    },
+    Module {
+        name: "mysql_db",
+        summary: "Add or remove MySQL databases",
+        description: "Manages MySQL databases.",
+        params: &[
+            ("name", "Database name.", true),
+            ("state", "`present`, `absent`, `dump`, `import`.", false),
+            ("login_user", "User.", false),
+            ("login_password", "Password.", false),
+            ("login_host", "Host.", false),
+        ],
+    },
+    Module {
+        name: "mysql_user",
+        summary: "Adds or removes a user from a MySQL database",
+        description: "Manages MySQL users and grants.",
+        params: &[
+            ("name", "User name.", true),
+            ("password", "Password.", false),
+            ("priv", "Privileges.", false),
+            ("state", "`present` or `absent`.", false),
+            ("login_user", "Login user.", false),
+            ("login_password", "Login password.", false),
+        ],
+    },
+    Module {
+        name: "postgresql_db",
+        summary: "Add or remove PostgreSQL databases",
+        description: "Manages PostgreSQL databases.",
+        params: &[
+            ("name", "Database name.", true),
+            ("state", "`present`, `absent`, `dump`, `restore`.", false),
+            ("login_user", "User.", false),
+            ("login_password", "Password.", false),
+            ("login_host", "Host.", false),
+        ],
+    },
+    Module {
+        name: "docker_container",
+        summary: "Manage Docker containers",
+        description: "Runs and configures containers.",
+        params: &[
+            ("name", "Container name.", true),
+            ("image", "Image.", false),
+            ("state", "`started`, `stopped`, `absent`, `present`.", false),
+            ("ports", "Port mappings.", false),
+            ("env", "Environment.", false),
+            ("volumes", "Volumes.", false),
+        ],
+    },
+    Module {
+        name: "kubernetes",
+        summary: "Manage Kubernetes objects",
+        description: "Creates, patches or deletes Kubernetes resources.",
+        params: &[
+            ("api_version", "API version.", false),
+            ("kind", "Object kind.", false),
+            ("name", "Object name.", false),
+            ("namespace", "Namespace.", false),
+            ("state", "`present` or `absent`.", false),
+            ("definition", "Inline object.", false),
+            ("src", "Object file.", false),
+        ],
+    },
+];
+
+/// The canonical FQCN of a catalogue module.
+pub fn fqcn_of(name: &str) -> String {
+    match name {
+        "docker_container" => "community.docker.docker_container".into(),
+        "kubernetes" => "kubernetes.core.k8s".into(),
+        "mysql_db" | "mysql_user" => format!("community.mysql.{name}"),
+        "postgresql_db" => format!("community.postgresql.{name}"),
+        _ => format!("ansible.builtin.{name}"),
+    }
+}
+
+impl ModuleDoc {
+    fn from_builtin(module: &Module) -> Self {
+        ModuleDoc {
+            name: module.name.to_string(),
+            fqcn: fqcn_of(module.name),
+            summary: module.summary.to_string(),
+            description: module.description.to_string(),
+            params: module
+                .params
+                .iter()
+                .map(|(name, description, required)| ParamDoc {
+                    name: (*name).to_string(),
+                    description: (*description).to_string(),
+                    required: *required,
+                    ..ParamDoc::default()
+                })
+                .collect(),
+            source: None,
+        }
+    }
+
+    pub fn param(&self, name: &str) -> Option<&ParamDoc> {
+        self.params
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Markdown documentation for hover and commands.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("### `{}`\n\n", self.fqcn));
+        if !self.summary.is_empty() {
+            out.push_str(&format!("{}\n\n", self.summary));
+        }
+        if !self.description.is_empty() && self.description != self.summary {
+            out.push_str(&format!("{}\n\n", self.description));
+        }
+        if let Some(source) = &self.source {
+            out.push_str(&format!("_Defined in `{source}`._\n\n"));
+        }
+        if self.params.is_empty() {
+            out.push_str("_No parameters._\n");
+        } else {
+            out.push_str(
+                "| Parameter | Type | Required | Default | Description |\n|---|---|---|---|---|\n",
+            );
+            for p in &self.params {
+                out.push_str(&format!(
+                    "| `{}` | {} | {} | {} | {} |\n",
+                    p.name,
+                    p.ty,
+                    if p.required { "yes" } else { "" },
+                    p.default
+                        .as_deref()
+                        .map(|d| format!("`{d}`"))
+                        .unwrap_or_default(),
+                    p.description
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn render_param(&self, name: &str) -> Option<String> {
+        self.param(name).map(|p| {
+            let mut out = format!(
+                "### `{}.{}`\n\n{}\n\n{}",
+                self.fqcn,
+                p.name,
+                if p.required { "Required." } else { "Optional." },
+                p.description
+            );
+            if !p.ty.is_empty() {
+                out.push_str(&format!("\n\nType: `{}`", p.ty));
+            }
+            if let Some(default) = &p.default {
+                out.push_str(&format!("\n\nDefault: `{default}`"));
+            }
+            if !p.choices.is_empty() {
+                out.push_str(&format!(
+                    "\n\nChoices: {}",
+                    p.choices
+                        .iter()
+                        .map(|c| format!("`{c}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            out
+        })
+    }
+}
+
+fn json_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => clean_ansible_text(text),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(json_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        serde_json::Value::Null => String::new(),
+        other => clean_ansible_text(&other.to_string()),
+    }
+}
+
+fn clean_ansible_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let marker = rest
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, 'M' | 'C' | 'I' | 'B' | 'V' | 'U' | 'L'));
+        if let Some(marker) = marker
+            && rest[marker.len_utf8()..].starts_with('(')
+            && let Some(close) = rest[marker.len_utf8() + 1..].find(')')
+        {
+            let inner = &rest[marker.len_utf8() + 1..marker.len_utf8() + 1 + close];
+            match marker {
+                'M' | 'C' => out.push_str(&format!("`{inner}`")),
+                'I' => out.push_str(&format!("*{inner}*")),
+                'B' => out.push_str(&format!("**{inner}**")),
+                'V' => out.push_str(inner),
+                'U' => out.push_str(&format!("<{inner}>")),
+                'L' => {
+                    if let Some((label, url)) = inner.split_once(',') {
+                        out.push_str(&format!("[{}]({})", label.trim(), url.trim()));
+                    } else {
+                        out.push_str(inner);
+                    }
+                }
+                _ => out.push_str(inner),
+            }
+            i += marker.len_utf8() + 1 + close + 1;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+impl ModuleDoc {
+    pub fn from_ansible_doc_json(requested: &str, output: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(output).ok()?;
+        let object = value.as_object()?;
+        let (key, entry) = object
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(requested))
+            .or_else(|| object.iter().next())?;
+        let doc = entry.get("doc")?;
+        let fqcn = doc
+            .get("module")
+            .and_then(|value| value.as_str())
+            .filter(|name| name.contains('.'))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if requested.contains('.') {
+                    requested.to_string()
+                } else {
+                    key.clone()
+                }
+            });
+        let name = fqcn.rsplit('.').next().unwrap_or(requested).to_string();
+        let summary = doc
+            .get("short_description")
+            .map(json_text)
+            .unwrap_or_default();
+        let description = doc.get("description").map(json_text).unwrap_or_default();
+        let mut params = Vec::new();
+        if let Some(options) = doc.get("options").and_then(|value| value.as_object()) {
+            for (param_name, info) in options {
+                let Some(info) = info.as_object() else {
+                    continue;
+                };
+                let description = info.get("description").map(json_text).unwrap_or_default();
+                let required = info
+                    .get("required")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let ty = info
+                    .get("type")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let default = info
+                    .get("default")
+                    .filter(|value| !value.is_null())
+                    .map(json_text)
+                    .filter(|value| !value.is_empty());
+                let choices = info
+                    .get("choices")
+                    .and_then(|value| value.as_array())
+                    .map(|items| items.iter().map(json_text).collect())
+                    .unwrap_or_default();
+                params.push(ParamDoc {
+                    name: param_name.clone(),
+                    description,
+                    required,
+                    ty,
+                    default,
+                    choices,
+                });
+            }
+        }
+        Some(ModuleDoc {
+            name,
+            fqcn,
+            summary,
+            description,
+            params,
+            source: Some("ansible-doc".into()),
+        })
+    }
+
+    pub fn from_online_html(requested: &str, html: &str) -> Option<Self> {
+        let title = extract_between(html, "<title>", "</title>")
+            .map(html_text)
+            .unwrap_or_default();
+        let mut fqcn = if requested.contains('.') {
+            requested.to_string()
+        } else {
+            format!("ansible.builtin.{requested}")
+        };
+        let mut summary = String::new();
+        if let Some((left, right)) = title.split_once(" module") {
+            if left.contains('.') {
+                fqcn = left.trim().to_string();
+            }
+            summary = right
+                .trim_start_matches([' ', '–', '-', '—', ':'])
+                .split(" — ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+        let description = extract_between(html, "<section id=\"synopsis\">", "</section>")
+            .map(|section| {
+                let mut paragraphs = Vec::new();
+                let mut rest = section;
+                while let Some(start) = rest.find("<p>") {
+                    rest = &rest[start + 3..];
+                    let Some(end) = rest.find("</p>") else { break };
+                    let text = html_text(&rest[..end]);
+                    if !text.is_empty() {
+                        paragraphs.push(text);
+                    }
+                    rest = &rest[end + 4..];
+                }
+                paragraphs.join("\n\n")
+            })
+            .unwrap_or_default();
+        if summary.is_empty() {
+            summary = description
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+        }
+        let mut params = Vec::new();
+        if let Some(section) = extract_between(html, "<section id=\"parameters\">", "</section>") {
+            let mut rest = section;
+            while let Some(row_start) = rest.find("<tr class=\"row-") {
+                rest = &rest[row_start..];
+                let row_end = rest.find("</tr>").unwrap_or(rest.len());
+                let row = &rest[..row_end];
+                rest = &rest[row_end..];
+                let cells: Vec<&str> = row.split("<td").skip(1).collect();
+                if cells.len() < 2 {
+                    continue;
+                }
+                let first = cells[0];
+                let second = cells[1];
+                let name = extract_between(first, "ansible-option-title", "</p>")
+                    .and_then(|chunk| extract_between(chunk, "<strong>", "</strong>"))
+                    .map(html_text)
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let required = first.contains("ansible-option-required");
+                let ty = extract_between(first, "ansible-option-type\">", "</span>")
+                    .map(html_text)
+                    .unwrap_or_default();
+                let description = html_text(
+                    second
+                        .split_once('>')
+                        .map(|(_, content)| content)
+                        .unwrap_or(second),
+                );
+                let description = description
+                    .replace("Permalink to this option", "")
+                    .trim()
+                    .to_string();
+                params.push(ParamDoc {
+                    name,
+                    description,
+                    required,
+                    ty,
+                    ..ParamDoc::default()
+                });
+            }
+        }
+        if summary.is_empty() && description.is_empty() && params.is_empty() {
+            return None;
+        }
+        let name = fqcn.rsplit('.').next().unwrap_or(&fqcn).to_string();
+        Some(ModuleDoc {
+            name,
+            fqcn,
+            summary,
+            description,
+            params,
+            source: Some("docs.ansible.com".into()),
+        })
+    }
+}
+
+fn extract_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let start = text.find(start)? + start.len();
+    let rest = &text[start..];
+    let end = rest.find(end)?;
+    Some(&rest[..end])
+}
+
+fn html_text(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in fragment.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl ModuleRegistry {
+    /// Built-in and popular collection modules, without project discovery.
+    pub fn new() -> Self {
+        Self {
+            docs: MODULES.iter().map(ModuleDoc::from_builtin).collect(),
+        }
+    }
+
+    pub fn all(&self) -> &[ModuleDoc] {
+        &self.docs
+    }
+
+    pub fn contains(&self, fqcn: &str) -> bool {
+        self.docs.iter().any(|d| d.fqcn.eq_ignore_ascii_case(fqcn))
+    }
+
+    /// Adds one module unless its FQCN is already known.
+    pub fn add(&mut self, doc: ModuleDoc) {
+        if doc.name.is_empty() || self.contains(&doc.fqcn) {
+            return;
+        }
+        self.docs.push(doc);
+    }
+
+    /// Resolves a module name: an exact FQCN, or a short name (`ansible.builtin`
+    /// first, then a unique collection module).
+    pub fn find(&self, name: &str) -> Option<&ModuleDoc> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if name.contains('.') {
+            if let Some(doc) = self.docs.iter().find(|d| d.fqcn.eq_ignore_ascii_case(name)) {
+                return Some(doc);
+            }
+            // `ansible.legacy.x` is the short-name namespace.
+            if let Some(short) = name.strip_prefix("ansible.legacy.")
+                && let Some(doc) = self.docs.iter().find(|d| {
+                    d.fqcn
+                        .eq_ignore_ascii_case(&format!("ansible.builtin.{short}"))
+                })
+            {
+                return Some(doc);
+            }
+            return None;
+        }
+        if let Some(doc) = self
+            .docs
+            .iter()
+            .find(|d| d.fqcn.starts_with("ansible.builtin.") && d.name.eq_ignore_ascii_case(name))
+        {
+            return Some(doc);
+        }
+        let mut matches = self
+            .docs
+            .iter()
+            .filter(|d| d.name.eq_ignore_ascii_case(name));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    /// Reads a collection or role module from its Python source.
+    pub fn add_python_module(&mut self, path: &str, text: &str, fqcn_base: Option<&str>) {
+        if let Some(doc) = parse_python_module(path, text, fqcn_base) {
+            self.add(doc);
+        }
+    }
+}
+
+/// Extracts the first `DOCUMENTATION = ...` string of an Ansible module.
+pub fn python_documentation(text: &str) -> Option<String> {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("DOCUMENTATION") {
+            continue;
+        }
+        let after = &trimmed["DOCUMENTATION".len()..];
+        let after = after.trim_start();
+        if !after.starts_with('=') {
+            continue;
+        }
+        let mut rest = after[1..].trim_start().to_string();
+        // The documentation may start on the same line or after it.
+        loop {
+            if let Some(pos) = ["'''", "\"\"\""]
+                .iter()
+                .filter_map(|q| rest.find(q).map(|p| (p, *q)))
+                .min_by_key(|(p, _)| *p)
+            {
+                let (start, quote) = pos;
+                let content_start = start + 3;
+                let mut content = rest[content_start..].to_string();
+                if let Some(end) = content.find(quote) {
+                    content.truncate(end);
+                    return Some(content);
+                }
+                for line in lines.by_ref() {
+                    if let Some(end) = line.find(quote) {
+                        content.push('\n');
+                        content.push_str(&line[..end]);
+                        return Some(content);
+                    }
+                    content.push('\n');
+                    content.push_str(line);
+                }
+                return Some(content);
+            }
+            match lines.next() {
+                Some(line) => {
+                    rest.push('\n');
+                    rest.push_str(line);
+                }
+                None => return None,
+            }
+        }
+    }
+    None
+}
+
+fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Option<ModuleDoc> {
+    let doc = python_documentation(text)?;
+    let stem = path
+        .rsplit('/')
+        .next()?
+        .strip_suffix(".py")
+        .unwrap_or("module");
+    let keys = yaml_scan::scan_keys(&doc);
+    let top = keys.iter().map(|k| k.indent).min().unwrap_or(0);
+    let name = keys
+        .iter()
+        .find(|k| k.indent == top && k.key == "module")
+        .map(|k| k.value.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| stem.to_string());
+    let summary = keys
+        .iter()
+        .find(|k| k.indent == top && k.key == "short_description")
+        .map(|k| k.value.clone())
+        .unwrap_or_default();
+    let description = keys
+        .iter()
+        .find(|k| k.indent == top && k.key == "description")
+        .map(|k| k.value.clone())
+        .unwrap_or_default();
+    let fqcn = match fqcn_base {
+        Some(base) => format!("{base}.{name}"),
+        None => name.clone(),
+    };
+    let mut params: Vec<ParamDoc> = Vec::new();
+    if let Some(options) = keys.iter().find(|k| k.indent == top && k.key == "options") {
+        let option_indent = keys
+            .iter()
+            .filter(|k| k.indent > options.indent && k.line > options.line)
+            .map(|k| k.indent)
+            .min()
+            .unwrap_or(options.indent + 2);
+        for (i, key) in keys.iter().enumerate() {
+            if key.line <= options.line || key.indent != option_indent {
+                continue;
+            }
+            if params.iter().any(|p| &p.name == &key.key) {
+                continue;
+            }
+            let mut param = ParamDoc {
+                name: key.key.clone(),
+                ..ParamDoc::default()
+            };
+            for field in keys.iter().skip(i + 1) {
+                if field.indent <= option_indent {
+                    break;
+                }
+                match field.key.as_str() {
+                    "description" => param.description = field.value.clone(),
+                    "required" => {
+                        param.required = field.value.eq_ignore_ascii_case("true")
+                            || field.value.eq_ignore_ascii_case("yes")
+                    }
+                    "type" => param.ty = field.value.clone(),
+                    "default" => {
+                        if !field.value.is_empty() {
+                            param.default = Some(field.value.clone());
+                        }
+                    }
+                    "choices" => {
+                        if field.value.starts_with('[') {
+                            param.choices = field
+                                .value
+                                .trim_matches(['[', ']'])
+                                .split(',')
+                                .map(|c| c.trim().trim_matches(['\'', '"']).to_string())
+                                .filter(|c| !c.is_empty())
+                                .collect();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            params.push(param);
+        }
+    }
+    Some(ModuleDoc {
+        name,
+        fqcn,
+        summary,
+        description,
+        params,
+        source: Some(path.to_string()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_modules_by_short_name_and_fqdn() {
+        let registry = ModuleRegistry::new();
+        assert_eq!(registry.find("copy").unwrap().name, "copy");
+        assert_eq!(registry.find("ansible.builtin.copy").unwrap().name, "copy");
+        assert!(registry.find("does.not.exist").is_none());
+        assert!(
+            registry.find("community.general.copy").is_none(),
+            "an FQDN never falls back to the built-in short name"
+        );
+    }
+
+    #[test]
+    fn renders_parameters() {
+        let registry = ModuleRegistry::new();
+        let module = registry.find("copy").unwrap();
+        assert!(module.render().contains("| `dest` |"));
+        assert!(module.render_param("mode").unwrap().contains("Optional"));
+    }
+
+    #[test]
+    fn parses_current_ansible_doc_json() {
+        let json = r#"{"ansible.builtin.copy":{"doc":{"module":"ansible.builtin.copy","short_description":"Copy files","description":["Copies M(ansible.builtin.copy) with C(content)."],"options":{"dest":{"description":["Destination path."],"required":true,"type":"path"},"state":{"description":"State.","choices":["present","absent"],"default":"present","type":"str"}}}}}"#;
+        let doc = ModuleDoc::from_ansible_doc_json("copy", json).unwrap();
+        assert_eq!(doc.name, "copy");
+        assert_eq!(doc.fqcn, "ansible.builtin.copy");
+        assert!(doc.summary.contains("Copy files"));
+        assert!(doc.description.contains("`ansible.builtin.copy`"));
+        let dest = doc.param("dest").unwrap();
+        assert!(dest.required);
+        assert_eq!(dest.ty, "path");
+        let state = doc.param("state").unwrap();
+        assert_eq!(state.choices, vec!["present", "absent"]);
+        assert_eq!(state.default.as_deref(), Some("present"));
+    }
+
+    #[test]
+    fn parses_online_module_documentation_html() {
+        let html = r#"<html><head><title>ansible.builtin.copy module – Copy files to remote locations — Ansible Community Documentation</title></head><body><section id="synopsis"><ul><li><p>Copies files to the target.</p></li></ul></section><section id="parameters"><table><tr class="row-odd"><td><div><p class="ansible-option-title" id="x"><strong>dest</strong></p><p class="ansible-option-type-line"><span class="ansible-option-type">path</span> / <span class="ansible-option-required">required</span></p></div></td><td><div><p>Destination path.</p></div></td></tr></table></section></body></html>"#;
+        let doc = ModuleDoc::from_online_html("ansible.builtin.copy", html).unwrap();
+        assert_eq!(doc.fqcn, "ansible.builtin.copy");
+        assert!(doc.summary.contains("Copy files"));
+        assert!(doc.description.contains("Copies files"));
+        let dest = doc.param("dest").unwrap();
+        assert!(dest.required);
+        assert_eq!(dest.ty, "path");
+        assert!(dest.description.contains("Destination path"));
+    }
+
+    #[test]
+    fn reads_collection_module_documentation() {
+        let source = r#"
+DOCUMENTATION = r'''
+---
+module: widget
+short_description: Manage widgets
+description:
+  - Creates and removes widgets.
+options:
+  name:
+    description: Widget name.
+    required: true
+    type: str
+  state:
+    description: Desired state.
+    choices: [present, absent]
+    default: present
+    type: str
+'''
+
+EXAMPLES = r'''
+- name: Make a widget
+  widget:
+    name: demo
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        assert_eq!(doc.summary, "Manage widgets");
+        assert!(doc.param("name").unwrap().required);
+        assert_eq!(
+            doc.param("state").unwrap().choices,
+            vec!["present", "absent"]
+        );
+        assert_eq!(
+            doc.param("state").unwrap().default.as_deref(),
+            Some("present")
+        );
+        assert!(registry.find("widget").is_some());
+        assert!(
+            registry
+                .find("acme.tools.widget")
+                .unwrap()
+                .render()
+                .contains("acme.tools.widget")
+        );
+    }
+}

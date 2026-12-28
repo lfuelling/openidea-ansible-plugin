@@ -1,0 +1,989 @@
+//! Navigation helpers: local files, handlers, module calls and path ranking.
+
+use openidea_plugin::host::Project;
+
+use crate::modules::ModuleRegistry;
+use crate::structure::Structure;
+use crate::util;
+use crate::yaml_scan;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandlerDef {
+    pub name: String,
+    pub topic: Option<String>,
+    pub path: String,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub column: u32,
+    pub end_column: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandlerRef {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRefKind {
+    Template,
+    Copy,
+    Tasks,
+    Vars,
+    Playbook,
+    Script,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRef {
+    pub value: String,
+    pub start: usize,
+    pub end: usize,
+    pub kind: FileRefKind,
+}
+
+fn scalar_inner(text: &str, start: usize, end: usize) -> Option<(String, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    if e - s >= 2 && (bytes[s] == b'"' || bytes[s] == b'\'') && bytes[e - 1] == bytes[s] {
+        s += 1;
+        e -= 1;
+    }
+    if s >= e {
+        return None;
+    }
+    Some((text[s..e].to_string(), s, e))
+}
+
+pub fn scalar_value(text: &str, key: &yaml_scan::KeyLine) -> Option<(String, usize, usize)> {
+    scalar_inner(text, key.value_start, key.value_start + key.value.len())
+}
+
+fn flow_list_values(text: &str, start: usize, end: usize) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let segment = &text[start..end];
+    let mut quote: Option<u8> = None;
+    let mut entry_start = 0usize;
+    let bytes = segment.as_bytes();
+    let push = |a: usize, b: usize, out: &mut Vec<(String, usize, usize)>| {
+        if let Some(v) = scalar_inner(text, start + a, start + b) {
+            out.push(v);
+        }
+    };
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b',' => {
+                push(entry_start, i, &mut out);
+                entry_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if entry_start < bytes.len() {
+        push(entry_start, bytes.len(), &mut out);
+    }
+    out
+}
+
+/// Scalar value or list items belonging to a YAML key.
+fn key_values(text: &str, key: &yaml_scan::KeyLine) -> Vec<(String, usize, usize)> {
+    if !key.value.is_empty() {
+        let start = key.value_start;
+        let end = key.value_start + key.value.len();
+        if key.value.starts_with('[') && key.value.ends_with(']') && end > start + 2 {
+            return flow_list_values(text, start + 1, end - 1);
+        }
+        return scalar_value(text, key).into_iter().collect();
+    }
+    let starts = util::line_starts(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::new();
+    let mut line_no = key.line + 1;
+    while line_no < lines.len() {
+        let line = lines[line_no];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            line_no += 1;
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= key.indent {
+            break;
+        }
+        let Some(rest) = line.trim_start().strip_prefix("- ") else {
+            break;
+        };
+        let rest_trim = rest.trim();
+        if !rest_trim.is_empty() {
+            let col = line.find(rest_trim).unwrap_or(0);
+            let start = starts[line_no] + col;
+            if let Some(v) = scalar_inner(text, start, start + rest_trim.len()) {
+                out.push(v);
+            }
+        }
+        line_no += 1;
+    }
+    out
+}
+
+pub fn handler_refs(text: &str) -> Vec<HandlerRef> {
+    let mut out = Vec::new();
+    for key in yaml_scan::scan_keys(text) {
+        if key.key != "notify" {
+            continue;
+        }
+        for (name, start, end) in key_values(text, &key) {
+            if name.contains("{{") || name.contains("{%") {
+                continue;
+            }
+            out.push(HandlerRef { name, start, end });
+        }
+    }
+    out
+}
+
+pub fn handler_ref_at(text: &str, offset: usize) -> Option<HandlerRef> {
+    handler_refs(text)
+        .into_iter()
+        .find(|r| r.start <= offset && offset <= r.end)
+}
+
+pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<HandlerDef> {
+    let starts = util::line_starts(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let keys = yaml_scan::scan_keys(text);
+    let mut ranges = Vec::new();
+    if handlers_file {
+        ranges.push((0, lines.len()));
+    } else {
+        for key in &keys {
+            if key.key != "handlers" {
+                continue;
+            }
+            let end = keys
+                .iter()
+                .find(|k| k.line > key.line && k.indent <= key.indent)
+                .map(|k| k.line)
+                .unwrap_or(lines.len());
+            ranges.push((key.line + 1, end));
+        }
+    }
+    let mut out = Vec::new();
+    for (range_start, range_end) in ranges {
+        let mut i = range_start;
+        while i < range_end && i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim_start();
+            let lead = line.len() - trimmed.len();
+            if !trimmed.starts_with("- ") || trimmed.starts_with('#') {
+                i += 1;
+                continue;
+            }
+            let mut end = i + 1;
+            while end < range_end && end < lines.len() {
+                let l = lines[end];
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    end += 1;
+                    continue;
+                }
+                let ind = l.len() - l.trim_start().len();
+                if ind <= lead {
+                    break;
+                }
+                end += 1;
+            }
+            let task_col = keys
+                .iter()
+                .find(|k| k.line == i)
+                .map(|k| k.key_start - starts[i])
+                .unwrap_or(lead + 2);
+            let mut name: Option<(String, usize, usize, usize)> = None;
+            let mut topics: Vec<String> = Vec::new();
+            for key in &keys {
+                if key.line < i || key.line >= end {
+                    continue;
+                }
+                let col = key.key_start.saturating_sub(starts[key.line]);
+                if col != task_col {
+                    continue;
+                }
+                if key.key == "name" {
+                    if let Some((v, s, e)) = scalar_value(text, key) {
+                        name = Some((v, s, e, key.line));
+                    }
+                } else if key.key == "listen" {
+                    for (v, _, _) in key_values(text, key) {
+                        if !v.contains("{{") && !v.contains("{%") {
+                            topics.push(v);
+                        }
+                    }
+                }
+            }
+            if let Some((v, s, e, line_no)) = name {
+                let pos = util::position(text, &starts, s);
+                let end_pos = util::position(text, &starts, e);
+                if topics.is_empty() {
+                    out.push(HandlerDef {
+                        name: v,
+                        topic: None,
+                        path: path.to_string(),
+                        line: line_no,
+                        start: s,
+                        end: e,
+                        column: pos.character,
+                        end_column: end_pos.character,
+                    });
+                } else {
+                    for topic in topics {
+                        out.push(HandlerDef {
+                            name: v.clone(),
+                            topic: Some(topic),
+                            path: path.to_string(),
+                            line: line_no,
+                            start: s,
+                            end: e,
+                            column: pos.character,
+                            end_column: end_pos.character,
+                        });
+                    }
+                }
+            }
+            i = end;
+        }
+    }
+    out
+}
+
+pub fn common_dir_depth(a: &str, b: &str) -> usize {
+    fn parent(p: &str) -> &str {
+        p.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
+    }
+    let pa: Vec<&str> = parent(a).split('/').filter(|p| !p.is_empty()).collect();
+    let pb: Vec<&str> = parent(b).split('/').filter(|p| !p.is_empty()).collect();
+    pa.iter().zip(pb.iter()).take_while(|(x, y)| x == y).count()
+}
+
+pub fn find_handler<'a>(
+    handlers: &'a [HandlerDef],
+    doc_path: &str,
+    name: &str,
+) -> Option<&'a HandlerDef> {
+    let mut best: Option<(&'a HandlerDef, usize)> = None;
+    for handler in handlers {
+        if handler.name != name && handler.topic.as_deref() != Some(name) {
+            continue;
+        }
+        let score = if handler.path == doc_path {
+            usize::MAX
+        } else {
+            common_dir_depth(doc_path, &handler.path)
+        };
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((handler, score));
+        }
+    }
+    best.map(|(handler, _)| handler)
+}
+
+pub fn normalize_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && *last != ".."
+                {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
+}
+
+pub fn resolve_file_ref(
+    project: &Project,
+    structure: &Structure,
+    doc_path: &str,
+    file_ref: &FileRef,
+) -> Option<String> {
+    let value = file_ref.value.trim();
+    if value.is_empty()
+        || value.contains("{{")
+        || value.contains("{%")
+        || value.starts_with('~')
+        || value.starts_with('[')
+    {
+        return None;
+    }
+    if value.starts_with('/') {
+        let candidate = normalize_path(value);
+        return project
+            .exists(&candidate)
+            .unwrap_or(false)
+            .then_some(candidate);
+    }
+    let current = parent_dir(doc_path).to_string();
+    let root = structure.root.trim_end_matches('/').to_string();
+    let role_root = structure
+        .roles
+        .iter()
+        .find(|role| {
+            let prefix = format!("{}/", role.path.trim_end_matches('/'));
+            doc_path.starts_with(&prefix)
+        })
+        .map(|role| role.path.trim_end_matches('/').to_string());
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push = |dir: String| {
+        if !dir.is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    let role_sub = |sub: &str, push: &mut dyn FnMut(String)| {
+        if let Some(role) = &role_root {
+            push(format!("{role}/{sub}"));
+        }
+    };
+    match file_ref.kind {
+        FileRefKind::Template => {
+            role_sub("templates", &mut push);
+            push(format!("{current}/templates"));
+            push(current.clone());
+            role_sub("files", &mut push);
+            push(format!("{root}/templates"));
+            push(root.clone());
+        }
+        FileRefKind::Copy => {
+            role_sub("files", &mut push);
+            push(format!("{current}/files"));
+            push(current.clone());
+            if let Some(role) = &role_root {
+                push(role.clone());
+            }
+            push(format!("{root}/files"));
+            push(root.clone());
+        }
+        FileRefKind::Tasks => {
+            push(current.clone());
+            role_sub("tasks", &mut push);
+            push(root.clone());
+        }
+        FileRefKind::Vars => {
+            push(current.clone());
+            push(format!("{current}/../vars"));
+            role_sub("vars", &mut push);
+            role_sub("defaults", &mut push);
+            push(root.clone());
+        }
+        FileRefKind::Playbook => {
+            push(current.clone());
+            push(root.clone());
+        }
+        FileRefKind::Script => {
+            role_sub("files", &mut push);
+            push(current.clone());
+            push(format!("{current}/files"));
+            push(format!("{root}/files"));
+            push(root.clone());
+        }
+        FileRefKind::File => {
+            push(current.clone());
+            role_sub("files", &mut push);
+            role_sub("templates", &mut push);
+            push(root.clone());
+        }
+    }
+    for dir in dirs {
+        let candidate = normalize_path(&format!("{}/{}", dir.trim_end_matches('/'), value));
+        if project.exists(&candidate).unwrap_or(false) {
+            return Some(candidate);
+        }
+    }
+    let candidate = normalize_path(&format!("{}/{}", root, value));
+    project
+        .exists(&candidate)
+        .unwrap_or(false)
+        .then_some(candidate)
+}
+
+pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
+    let starts = util::line_starts(text);
+    let keys = yaml_scan::scan_keys(text);
+    let mut stack: Vec<(usize, Option<String>)> = Vec::new();
+    let mut out = Vec::new();
+    for key in &keys {
+        let indent = key.key_start.saturating_sub(starts[key.line]);
+        while stack
+            .last()
+            .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
+        {
+            stack.pop();
+        }
+        let enclosing = stack.iter().rev().find_map(|(_, module)| module.as_deref());
+        if let Some(module) = registry.find(&key.key) {
+            let short = module.name.as_str();
+            if matches!(
+                short,
+                "include_tasks" | "import_tasks" | "include_vars" | "import_playbook" | "script"
+            ) && let Some((value, start, end)) = scalar_value(text, key)
+            {
+                let kind = match short {
+                    "include_vars" => FileRefKind::Vars,
+                    "import_playbook" => FileRefKind::Playbook,
+                    "script" => FileRefKind::Script,
+                    _ => FileRefKind::Tasks,
+                };
+                out.push(FileRef {
+                    value,
+                    start,
+                    end,
+                    kind,
+                });
+            }
+            stack.push((indent, Some(short.to_string())));
+        } else {
+            if key.key == "vars_files" {
+                for (value, start, end) in key_values(text, key) {
+                    if !value.contains("{{") && !value.contains("{%") {
+                        out.push(FileRef {
+                            value,
+                            start,
+                            end,
+                            kind: FileRefKind::Vars,
+                        });
+                    }
+                }
+            } else if key.key == "import_playbook"
+                && let Some((value, start, end)) = scalar_value(text, key)
+            {
+                out.push(FileRef {
+                    value,
+                    start,
+                    end,
+                    kind: FileRefKind::Playbook,
+                });
+            } else if key.key == "src"
+                && let Some(module) = enclosing
+                && let Some((value, start, end)) = scalar_value(text, key)
+            {
+                let kind = match module {
+                    "template" => FileRefKind::Template,
+                    "copy" => FileRefKind::Copy,
+                    "script" => FileRefKind::Script,
+                    _ => FileRefKind::File,
+                };
+                out.push(FileRef {
+                    value,
+                    start,
+                    end,
+                    kind,
+                });
+            } else if key.key == "file"
+                && let Some(module) = enclosing
+                && let Some((value, start, end)) = scalar_value(text, key)
+            {
+                let kind = match module {
+                    "include_tasks" | "import_tasks" => FileRefKind::Tasks,
+                    "include_vars" => FileRefKind::Vars,
+                    _ => FileRefKind::File,
+                };
+                out.push(FileRef {
+                    value,
+                    start,
+                    end,
+                    kind,
+                });
+            }
+            stack.push((indent, None));
+        }
+    }
+    out
+}
+
+pub fn file_ref_at(text: &str, offset: usize, registry: &ModuleRegistry) -> Option<FileRef> {
+    file_refs(text, registry)
+        .into_iter()
+        .find(|r| r.start <= offset && offset <= r.end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InventoryKind {
+    Group,
+    Host,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InventorySymbol {
+    pub kind: InventoryKind,
+    pub name: String,
+    pub path: String,
+    pub line: usize,
+    pub column: u32,
+    pub end_column: u32,
+}
+
+fn parse_ini_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
+    let starts = util::line_starts(text);
+    let mut out = Vec::new();
+    let mut section = String::new();
+    for (line_no, raw) in text.split('\n').enumerate() {
+        let code = util::strip_comment(raw);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_offset = starts.get(line_no).copied().unwrap_or(0);
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let (group, suffix) = match inner.split_once(':') {
+                Some((group, suffix)) => (group.trim(), suffix.trim().to_ascii_lowercase()),
+                None => (inner.trim(), String::new()),
+            };
+            if !group.is_empty() {
+                let start = line_offset + raw.find(group).unwrap_or(0);
+                let pos = util::position(text, &starts, start);
+                let end_pos = util::position(text, &starts, start + group.len());
+                out.push(InventorySymbol {
+                    kind: InventoryKind::Group,
+                    name: group.to_string(),
+                    path: path.to_string(),
+                    line: line_no,
+                    column: pos.character,
+                    end_column: end_pos.character,
+                });
+            }
+            section = suffix;
+            continue;
+        }
+        if section == "vars" {
+            continue;
+        }
+        let Some(token) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if token.contains('=') {
+            continue;
+        }
+        let start = line_offset + raw.find(token).unwrap_or(0);
+        let pos = util::position(text, &starts, start);
+        let end_pos = util::position(text, &starts, start + token.len());
+        out.push(InventorySymbol {
+            kind: if section == "children" {
+                InventoryKind::Group
+            } else {
+                InventoryKind::Host
+            },
+            name: token.to_string(),
+            path: path.to_string(),
+            line: line_no,
+            column: pos.character,
+            end_column: end_pos.character,
+        });
+    }
+    out
+}
+
+fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
+    let starts = util::line_starts(text);
+    let keys = yaml_scan::scan_keys(text);
+    let top_indent = keys
+        .iter()
+        .map(|key| key.key_start.saturating_sub(starts[key.line]))
+        .min()
+        .unwrap_or(0);
+    let mut stack: Vec<(usize, &str)> = Vec::new();
+    let mut out = Vec::new();
+    for key in &keys {
+        let indent = key.key_start.saturating_sub(starts[key.line]);
+        while stack
+            .last()
+            .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
+        {
+            stack.pop();
+        }
+        let parent = stack.last().map(|(_, name)| *name);
+        let kind = if indent == top_indent {
+            Some(InventoryKind::Group)
+        } else if parent == Some("children") {
+            Some(InventoryKind::Group)
+        } else if parent == Some("hosts") {
+            Some(InventoryKind::Host)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let pos = util::position(text, &starts, key.key_start);
+            let end_pos = util::position(text, &starts, key.key_end);
+            out.push(InventorySymbol {
+                kind,
+                name: key.key.clone(),
+                path: path.to_string(),
+                line: key.line,
+                column: pos.character,
+                end_column: end_pos.character,
+            });
+        }
+        stack.push((indent, key.key.as_str()));
+    }
+    out
+}
+
+pub fn parse_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with(".json") {
+        parse_yaml_inventory(text, path)
+    } else {
+        parse_ini_inventory(text, path)
+    }
+}
+
+pub fn find_inventory_symbol<'a>(
+    symbols: &'a [InventorySymbol],
+    doc_path: &str,
+    name: &str,
+) -> Option<&'a InventorySymbol> {
+    let mut best: Option<(&InventorySymbol, usize)> = None;
+    for symbol in symbols {
+        if symbol.name != name {
+            continue;
+        }
+        let score = if symbol.path == doc_path {
+            usize::MAX
+        } else {
+            common_dir_depth(doc_path, &symbol.path)
+        };
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((symbol, score));
+        }
+    }
+    best.map(|(symbol, _)| symbol)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRef {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn host_refs(text: &str) -> Vec<HostRef> {
+    let mut out = Vec::new();
+    for key in yaml_scan::scan_keys(text) {
+        if key.key != "hosts" && key.key != "delegate_to" {
+            continue;
+        }
+        for (value, start, end) in key_values(text, &key) {
+            if value.contains("{{") || value.contains("{%") {
+                continue;
+            }
+            let bytes = text.as_bytes();
+            let mut i = start;
+            while i < end {
+                let allowed =
+                    |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.';
+                if allowed(bytes[i]) {
+                    let token_start = i;
+                    while i < end && allowed(bytes[i]) {
+                        i += 1;
+                    }
+                    out.push(HostRef {
+                        name: text[token_start..i].to_string(),
+                        start: token_start,
+                        end: i,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn host_ref_at(text: &str, offset: usize) -> Option<HostRef> {
+    host_refs(text)
+        .into_iter()
+        .find(|r| r.start <= offset && offset <= r.end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginValueKind {
+    Become,
+    Connection,
+    Strategy,
+    Shell,
+}
+
+impl PluginValueKind {
+    pub fn docs_suffix(self) -> &'static str {
+        match self {
+            Self::Become => "become",
+            Self::Connection => "connection",
+            Self::Strategy => "strategy",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginValueRef {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+    pub kind: PluginValueKind,
+}
+
+pub fn plugin_value_refs(text: &str) -> Vec<PluginValueRef> {
+    let mut out = Vec::new();
+    for key in yaml_scan::scan_keys(text) {
+        let kind = match key.key.as_str() {
+            "become_method" | "ansible_become_method" => PluginValueKind::Become,
+            "connection" | "ansible_connection" => PluginValueKind::Connection,
+            "strategy" => PluginValueKind::Strategy,
+            "ansible_shell_type" => PluginValueKind::Shell,
+            _ => continue,
+        };
+        if let Some((value, start, end)) = scalar_value(text, &key) {
+            if value.contains("{{") || value.contains("{%") {
+                continue;
+            }
+            out.push(PluginValueRef {
+                name: value,
+                start,
+                end,
+                kind,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionRef {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn collection_refs(text: &str) -> Vec<CollectionRef> {
+    let mut out = Vec::new();
+    for key in yaml_scan::scan_keys(text) {
+        if key.key != "collections" {
+            continue;
+        }
+        for (value, start, end) in key_values(text, &key) {
+            if value.contains("{{") || value.contains("{%") {
+                continue;
+            }
+            out.push(CollectionRef {
+                name: value,
+                start,
+                end,
+            });
+        }
+    }
+    out
+}
+
+pub fn module_default_keys(text: &str) -> Vec<yaml_scan::KeyLine> {
+    let starts = util::line_starts(text);
+    let keys = yaml_scan::scan_keys(text);
+    let mut stack: Vec<(usize, &str)> = Vec::new();
+    let mut out = Vec::new();
+    for key in &keys {
+        let indent = key.key_start.saturating_sub(starts[key.line]);
+        while stack
+            .last()
+            .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
+        {
+            stack.pop();
+        }
+        if stack
+            .last()
+            .is_some_and(|(_, name)| *name == "module_defaults")
+        {
+            out.push(key.clone());
+        }
+        stack.push((indent, key.key.as_str()));
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleNameRef {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn action_module_refs(text: &str) -> Vec<ModuleNameRef> {
+    let mut out = Vec::new();
+    for key in yaml_scan::scan_keys(text) {
+        if key.key != "action" && key.key != "local_action" {
+            continue;
+        }
+        let Some((value, start, end)) = scalar_value(text, &key) else {
+            continue;
+        };
+        if value.contains("{{") || value.contains("{%") {
+            continue;
+        }
+        let raw = &text[start..end];
+        let Some(token) = raw.split_whitespace().next() else {
+            continue;
+        };
+        let col = raw.find(token).unwrap_or(0);
+        out.push(ModuleNameRef {
+            name: token.to_string(),
+            start: start + col,
+            end: start + col + token.len(),
+        });
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleRef {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn role_refs(text: &str) -> Vec<RoleRef> {
+    let starts = util::line_starts(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let keys = yaml_scan::scan_keys(text);
+    let mut out = Vec::new();
+    for key in &keys {
+        if key.key != "roles" || !key.value.is_empty() {
+            continue;
+        }
+        let mut line_no = key.line + 1;
+        while line_no < lines.len() {
+            let raw = lines[line_no];
+            let code = util::strip_comment(raw);
+            let trimmed = code.trim();
+            if trimmed.is_empty() {
+                line_no += 1;
+                continue;
+            }
+            let indent = code.len() - code.trim_start().len();
+            if indent <= key.indent {
+                break;
+            }
+            if let Some(rest) = code.trim_start().strip_prefix("- ") {
+                let rest_trim = rest.trim();
+                let value = if let Some(value) = rest_trim.strip_prefix("role:") {
+                    Some(value.trim())
+                } else if let Some(value) = rest_trim.strip_prefix("name:") {
+                    Some(value.trim())
+                } else if !rest_trim.contains(':') {
+                    Some(rest_trim)
+                } else {
+                    None
+                };
+                if let Some(value) = value {
+                    let value = value.trim_matches(['\'', '"']);
+                    if !value.is_empty() && !value.contains("{{") {
+                        let col = raw.find(value).unwrap_or(0);
+                        let start = starts[line_no] + col;
+                        out.push(RoleRef {
+                            name: value.to_string(),
+                            start,
+                            end: start + value.len(),
+                        });
+                    }
+                }
+            }
+            line_no += 1;
+        }
+    }
+    out
+}
+
+pub fn role_ref_at(text: &str, offset: usize) -> Option<RoleRef> {
+    role_refs(text)
+        .into_iter()
+        .find(|r| r.start <= offset && offset <= r.end)
+}
+
+pub fn find_role<'a>(structure: &'a Structure, name: &str) -> Option<&'a crate::structure::Role> {
+    structure.roles.iter().find(|role| role.name == name)
+}
+
+/// Keys that look like module invocations in task position.
+pub fn module_call_keys(text: &str, registry: &ModuleRegistry) -> Vec<yaml_scan::KeyLine> {
+    let starts = util::line_starts(text);
+    let keys = yaml_scan::scan_keys(text);
+    let mut stack: Vec<(usize, bool, &str)> = Vec::new();
+    let mut out = Vec::new();
+    for key in &keys {
+        let indent = key.key_start.saturating_sub(starts[key.line]);
+        while stack
+            .last()
+            .is_some_and(|(parent_indent, _, _)| indent <= *parent_indent)
+        {
+            stack.pop();
+        }
+        let inside_module = stack.iter().rev().any(|(_, is_module, _)| *is_module);
+        let in_data_mapping = stack
+            .iter()
+            .rev()
+            .find_map(|(_, is_module, name)| (!*is_module).then_some(*name))
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "vars"
+                        | "vars_files"
+                        | "vars_prompt"
+                        | "environment"
+                        | "args"
+                        | "loop_control"
+                        | "module_defaults"
+                        | "defaults"
+                )
+            });
+        let is_module = !inside_module
+            && !in_data_mapping
+            && (registry.find(&key.key).is_some() || crate::is_module_fqcn(&key.key));
+        if is_module {
+            out.push(key.clone());
+        }
+        stack.push((indent, is_module, key.key.as_str()));
+    }
+    out
+}
