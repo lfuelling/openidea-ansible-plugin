@@ -1,10 +1,10 @@
 id = "lfuelling.ansible"
 name = "Ansible"
-version = "1.0.1"
+version = "1.0.2"
 description = "Unofficial Ansible support: cross-file variables, Jinja2 highlighting, Vault, ansible-lint, module docs and project structure. Not affiliated with Red Hat, Ansible, or OpenIDEA."
 authors = ["lfuelling"]
 license = "MIT"
-change-notes = "1.0.1: Only resolve module documentation from confirmed task module references, keeping YAML values and comments out of automatic documentation lookups."
+change-notes = "1.0.2: Fix crashes on non-ASCII Jinja operators; add hover documentation for Jinja and Ansible filters, tests and global functions."
 categories = ["languages", "linters", "tools"]
 engines = { openidea = "^1.21" }
 wasm = "dist/plugin.wasm"

@@ -11,6 +11,7 @@
 //! * Search Everywhere categories and Run Anything integration
 
 mod jinja;
+mod jinja_docs;
 mod keywords;
 mod lint;
 mod modules;
@@ -2109,6 +2110,49 @@ impl HoverProvider for AnsiblePlugin {
         }
         let starts = line_starts(&doc.text);
         let offset = util::offset(&doc.text, &starts, at);
+        let (start, end, word) = util::dotted_word_at(&doc.text, at)?;
+        let callable = {
+            let mut kind = None;
+            for span in jinja::spans(&doc.text) {
+                if span.kind != jinja::SpanKind::Comment
+                    && span.content_start <= start
+                    && end <= span.content_end
+                {
+                    kind = jinja::callable_kind_in_range(
+                        &doc.text,
+                        span.content_start,
+                        span.content_end,
+                        start,
+                        end,
+                    );
+                    if kind.is_some() {
+                        break;
+                    }
+                }
+            }
+            if kind.is_none() {
+                for (range_start, range_end) in yaml_scan::jinja_expression_ranges(&doc.text) {
+                    if range_start <= start && end <= range_end {
+                        kind = jinja::callable_kind_in_range(
+                            &doc.text,
+                            range_start,
+                            range_end,
+                            start,
+                            end,
+                        );
+                        if kind.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            kind
+        };
+        if let Some(kind) = callable {
+            return Some(
+                Hover::new(jinja_docs::hover(kind, &word)).range(range_at(doc, start, end)),
+            );
+        }
         if let Some(reference) = jinja::ref_at(&doc.text, offset) {
             let doc_defs = document_defs(doc);
             let index = self.index_for_path(&doc.path);
@@ -2124,7 +2168,6 @@ impl HoverProvider for AnsiblePlugin {
             };
             return Some(Hover::new(markdown).range(range_at(doc, reference.start, reference.end)));
         }
-        let (start, end, word) = util::dotted_word_at(&doc.text, at)?;
         let project = host::project_of(&doc.path);
         if let Some(project) = &project {
             let _ = self.ensure_cache(project, false);
@@ -2833,6 +2876,13 @@ mod tests {
         }
     }
 
+    fn position_of(text: &str, needle: &str) -> Position {
+        let offset = text.find(needle).expect("needle in text") + needle.len() / 2;
+        let starts = line_starts(text);
+        let line = util::line_of(&starts, offset);
+        Position::new(line as u32, (offset - starts[line]) as u32)
+    }
+
     #[test]
     fn definitions_are_found_across_group_vars() {
         let mock = MockHost::install();
@@ -2899,6 +2949,65 @@ mod tests {
         assert_eq!(kind_of("{{"), Some(TokenKind::Operator));
         assert_eq!(kind_of("myvar"), Some(TokenKind::Variable));
         assert_eq!(kind_of("}}"), Some(TokenKind::Operator));
+    }
+
+    #[test]
+    fn hover_documents_jinja_filters_tests_and_functions() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let text = "- debug:\n    msg: \"{{ items | trim }}\"\n  when: items is defined and range(3) | length > 0\n";
+        let doc = editor(text);
+        let trim = HoverProvider::hover(&mut plugin, &doc, position_of(text, "trim")).unwrap();
+        assert!(
+            trim.markdown
+                .contains("Strip leading and trailing characters")
+        );
+        let defined =
+            HoverProvider::hover(&mut plugin, &doc, position_of(text, "defined")).unwrap();
+        assert!(
+            defined
+                .markdown
+                .contains("Return true if the variable is defined")
+        );
+        let range = HoverProvider::hover(&mut plugin, &doc, position_of(text, "range")).unwrap();
+        assert!(range.markdown.contains("range(stop)"));
+        let length = HoverProvider::hover(&mut plugin, &doc, position_of(text, "length")).unwrap();
+        assert!(length.markdown.contains("number of items"));
+    }
+
+    #[test]
+    fn hover_reports_unknown_jinja_callables() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let filter_text = "- debug:\n    msg: \"{{ value ~ 'lol' | strip }}\"\n";
+        let filter = HoverProvider::hover(
+            &mut plugin,
+            &editor(filter_text),
+            position_of(filter_text, "strip"),
+        )
+        .unwrap();
+        assert!(filter.markdown.contains("Unknown Jinja filter `strip`"));
+        assert!(filter.markdown.contains("trim"));
+        let test_text = "- debug:\n    msg: \"{{ value is bogus }}\"\n";
+        let test = HoverProvider::hover(
+            &mut plugin,
+            &editor(test_text),
+            position_of(test_text, "bogus"),
+        )
+        .unwrap();
+        assert!(test.markdown.contains("Unknown Jinja test `bogus`"));
+        let function_text = "- debug:\n    msg: \"{{ bogus_func(1) }}\"\n";
+        let function = HoverProvider::hover(
+            &mut plugin,
+            &editor(function_text),
+            position_of(function_text, "bogus_func"),
+        )
+        .unwrap();
+        assert!(
+            function
+                .markdown
+                .contains("Unknown Jinja function `bogus_func`")
+        );
     }
 
     #[test]

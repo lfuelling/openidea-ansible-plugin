@@ -515,6 +515,66 @@ pub fn expression_tokens(text: &str, start: usize, end: usize) -> Vec<JinjaToken
     out
 }
 
+/// Whether `start..end` names a filter, test or function inside one expression.
+pub fn callable_kind_in_range(
+    text: &str,
+    range_start: usize,
+    range_end: usize,
+    start: usize,
+    end: usize,
+) -> Option<crate::jinja_docs::CallableKind> {
+    if start < range_start || end > range_end || start >= end {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    tokenize_expr(
+        text,
+        range_start,
+        range_end,
+        SpanKind::Expression,
+        &mut tokens,
+    );
+    if tokens.iter().any(|token| {
+        matches!(token.class, TokenClass::String | TokenClass::Comment)
+            && token.start < end
+            && start < token.end
+    }) {
+        return None;
+    }
+    let before = &text[range_start..start];
+    let trimmed = before.trim_end();
+    if let Some(prev) = trimmed.chars().next_back()
+        && prev == '|'
+    {
+        return Some(crate::jinja_docs::CallableKind::Filter);
+    }
+    if let Some(previous) = last_word(trimmed) {
+        if previous.eq_ignore_ascii_case("is") {
+            return Some(crate::jinja_docs::CallableKind::Test);
+        }
+        if previous.eq_ignore_ascii_case("not") {
+            let rest = trimmed[..trimmed.len() - previous.len()].trim_end();
+            if last_word(rest).is_some_and(|word| word.eq_ignore_ascii_case("is")) {
+                return Some(crate::jinja_docs::CallableKind::Test);
+            }
+        }
+    }
+    let word = &text[start..end];
+    if !word.contains('.') && text[end..range_end].trim_start().starts_with('(') {
+        return Some(crate::jinja_docs::CallableKind::Function);
+    }
+    None
+}
+
+fn last_word(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_ident(bytes[start - 1]) {
+        start -= 1;
+    }
+    (start < bytes.len()).then(|| &text[start..])
+}
+
 /// The identifier at `offset` if it lies in a reference, plus the reference.
 pub fn ref_at(text: &str, offset: usize) -> Option<Name> {
     analyze(text)

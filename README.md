@@ -15,7 +15,7 @@ Unofficial Ansible support for [OpenIDEA](https://openidea.ai): cross-file varia
 
 - **Plugin id:** `lfuelling.ansible`
 - **Publisher:** `lfuelling`
-- **Version:** 1.0.1
+- **Version:** 1.0.2
 - **Minimum OpenIDEA API:** 1.21 (`engines.openidea = "^1.21"`)
 
 ## Requirements
@@ -60,9 +60,11 @@ openidea-plugin link .
   and special plugin values link to the Ansible docs.
 - **Jinja2**: highlighted inside `{{ ... }}` / `{% ... %}` blocks and in bare
   Ansible expressions such as `when`, `changed_when`, `failed_when`, `until`,
-  assert `that`, `loop` and `with_*`. Jinja files also get their underlying
-  language (YAML, JSON, XML, HTML, INI, Markdown, Python) injected back for
-  highlighting.
+  assert `that`, `loop` and `with_*`. Hover documentation is available for
+  built-in Jinja and Ansible filters, tests and global functions, with an
+  unknown-filter/function hint for names that are not built in. Jinja files
+  also get their underlying language (YAML, JSON, XML, HTML, INI, Markdown,
+  Python) injected back for highlighting.
 - **Validation**: diagnostics for undefined variables, invalid special values
   such as `become_method`/`connection`/`strategy`, malformed collection names
   and invalid boolean keywords.
