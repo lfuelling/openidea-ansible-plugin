@@ -740,6 +740,18 @@ pub fn host_ref_at(text: &str, offset: usize) -> Option<HostRef> {
         .find(|r| r.start <= offset && offset <= r.end)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_list_handlers_are_not_duplicated() {
+        let refs = handler_refs("- copy:\n    src: x\n  notify: [Restart web, Reload service]\n");
+        let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["Restart web", "Reload service"]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginValueKind {
     Become,
