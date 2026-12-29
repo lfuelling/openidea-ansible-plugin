@@ -310,12 +310,38 @@ pub struct JinjaToken {
 
 fn tokenize_expr(text: &str, start: usize, end: usize, _kind: SpanKind, out: &mut Vec<JinjaToken>) {
     let bytes = text.as_bytes();
-    let mut i = start.min(bytes.len());
-    let end = end.min(bytes.len());
+    let mut start = start.min(bytes.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = end.min(bytes.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut i = start;
     let mut after_pipe = false;
     let mut after_is = false;
     while i < end {
         let b = bytes[i];
+        if !b.is_ascii() {
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            let s = i;
+            i = (i + ch.len_utf8()).min(end);
+            after_pipe = false;
+            after_is = false;
+            out.push(JinjaToken {
+                start: s,
+                end: i,
+                class: TokenClass::Operator,
+            });
+            continue;
+        }
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -572,5 +598,29 @@ mod tests {
         let text = "one {{ x }} two";
         let ranges = outside(text, &spans(text));
         assert_eq!(ranges, vec![(0, 3), (12, 15)]);
+    }
+
+    #[test]
+    fn non_ascii_operators_produce_char_boundary_tokens() {
+        let text = "{{ value ≤ 'x' }}";
+        let tokens = block_tokens(text, spans(text)[0]);
+        assert!(
+            tokens
+                .iter()
+                .all(|token| text.is_char_boundary(token.start) && text.is_char_boundary(token.end))
+        );
+        let le = tokens
+            .iter()
+            .find(|token| &text[token.start..token.end] == "≤")
+            .unwrap();
+        assert_eq!(le.class, TokenClass::Operator);
+
+        let bare = "value ≤ 'x'";
+        let tokens = expression_tokens(bare, 0, bare.len());
+        assert!(
+            tokens
+                .iter()
+                .all(|token| bare.is_char_boundary(token.start) && bare.is_char_boundary(token.end))
+        );
     }
 }

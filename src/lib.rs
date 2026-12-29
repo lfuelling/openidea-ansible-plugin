@@ -2902,6 +2902,28 @@ mod tests {
     }
 
     #[test]
+    fn unicode_jinja_operators_do_not_panic() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        let text = "- debug:\n    msg: \"{{ myvar ≤ 'lol' | strip }}\"\n  when: myvar ≤ 3\n";
+        mock.add_file("/p/site.yml", text);
+        let mut plugin = AnsiblePlugin::default();
+        let doc = editor(text);
+        let _ = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let request = SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/p/site.yml".into(),
+                language: "yaml".into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let _ = SyntaxDecorations::syntax_decorations(&mut plugin, &request);
+    }
+
+    #[test]
     fn jinja_highlighting_covers_expressions_and_bare_when_conditions() {
         let _mock = MockHost::install();
         let mut plugin = AnsiblePlugin::default();

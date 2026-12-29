@@ -24,7 +24,10 @@ pub fn line_of(starts: &[usize], offset: usize) -> usize {
 }
 
 pub fn position(text: &str, starts: &[usize], offset: usize) -> Position {
-    let offset = offset.min(text.len());
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
     let line = line_of(starts, offset);
     let start = starts[line];
     let character = text[start..offset].encode_utf16().count() as u32;
@@ -199,6 +202,19 @@ mod tests {
     fn comments_only_count_outside_quotes() {
         assert_eq!(strip_comment("a: 'x # y' # z").trim_end(), "a: 'x # y'");
         assert_eq!(strip_comment("a: b"), "a: b");
+    }
+
+    #[test]
+    fn positions_clamp_inside_multibyte_characters() {
+        let text = "a≤b";
+        let starts = line_starts(text);
+        assert_eq!(
+            position(text, &starts, 2),
+            Position {
+                line: 0,
+                character: 1
+            }
+        );
     }
 
     #[test]
