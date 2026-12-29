@@ -10,6 +10,8 @@
 //! * module/parameter documentation for collections, modules and FQDNs
 //! * Search Everywhere categories and Run Anything integration
 
+#[cfg(test)]
+mod fuzz_tests;
 mod jinja;
 mod jinja_docs;
 mod keywords;
