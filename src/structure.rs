@@ -105,9 +105,16 @@ fn add_collection(structure: &mut Structure, project: &Project, root: &str) -> O
     Some(fqcn)
 }
 
+fn has_path_segment(path: &str, segment: &str) -> bool {
+    path.split('/').any(|part| part == segment)
+}
+
 /// Whether a YAML path is variable/task data rather than a playbook.
 fn is_playbook_candidate(rel: &str) -> bool {
-    if rel.contains("group_vars/") || rel.contains("host_vars/") || rel.contains("molecule/") {
+    if has_path_segment(rel, "group_vars")
+        || has_path_segment(rel, "host_vars")
+        || has_path_segment(rel, "molecule")
+    {
         return false;
     }
     if rel.starts_with("templates/") || rel.contains("/templates/") {
@@ -167,9 +174,9 @@ impl Structure {
         yaml.dedup();
         for path in &yaml {
             let rel = display_path(&root, path);
-            if rel.contains("group_vars/") {
+            if has_path_segment(&rel, "group_vars") {
                 push_unique(&mut s.group_vars, path.clone());
-            } else if rel.contains("host_vars/") {
+            } else if has_path_segment(&rel, "host_vars") {
                 push_unique(&mut s.host_vars, path.clone());
             } else if let Some(pos) = rel.split('/').position(|part| part == "roles")
                 && let Some(category) = rel.split('/').nth(pos + 2)
@@ -203,7 +210,7 @@ impl Structure {
                         _ => push_unique(&mut role.templates, path.clone()),
                     }
                 }
-            } else if rel.contains("molecule/") {
+            } else if has_path_segment(&rel, "molecule") {
                 push_unique(&mut s.molecule, path.clone());
             }
             let root_role_file = root_is_role
@@ -263,9 +270,9 @@ impl Structure {
             if let Ok(found) = project.find_files(pattern, 2000) {
                 for path in found {
                     let rel = display_path(&root, &path);
-                    if rel.contains("group_vars/") {
+                    if has_path_segment(&rel, "group_vars") {
                         push_unique(&mut s.group_vars, path);
-                    } else if rel.contains("host_vars/") {
+                    } else if has_path_segment(&rel, "host_vars") {
                         push_unique(&mut s.host_vars, path);
                     } else {
                         push_unique(&mut s.inventories, path);
@@ -401,6 +408,21 @@ mod tests {
             .unwrap();
         assert_eq!(named_vars.tasks, vec!["/p/roles/vars/tasks/main.yml"]);
         assert!(named_vars.vars.is_empty());
+    }
+
+    #[test]
+    fn directory_matching_requires_path_segments() {
+        assert!(is_playbook_candidate("mygroup_vars/all.yml"));
+        assert!(is_playbook_candidate("notmolecule/x.yml"));
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/mygroup_vars/all.yml", "a: 1\n");
+        mock.add_file("/p/notmolecule/x.yml", "a: 1\n");
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure::detect(&project).unwrap();
+        assert!(structure.group_vars.is_empty());
+        assert!(structure.molecule.is_empty());
+        assert!(structure.playbooks.contains(&"/p/mygroup_vars/all.yml".to_string()));
     }
 
     #[test]
