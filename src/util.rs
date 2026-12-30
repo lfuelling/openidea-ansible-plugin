@@ -142,15 +142,29 @@ pub fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Strips a leading `#` or `;` INI comment.
+/// Strips a leading `;` INI comment, or a `#` comment outside quotes.
 pub fn strip_ini_comment(line: &str) -> &str {
-    let code = strip_comment(line);
-    if let Some(i) = code.find(';')
-        && code[..i].trim().is_empty()
-    {
-        return &code[..i];
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if double && escaped {
+            escaped = false;
+            continue;
+        }
+        if double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '#' if !single && !double => return &line[..i],
+            ';' if !single && !double && line[..i].trim().is_empty() => return &line[..i],
+            _ => {}
+        }
     }
-    code
+    line
 }
 
 /// Relative path for display; falls back to the absolute path.
@@ -231,10 +245,13 @@ mod tests {
         assert_eq!(strip_ini_comment("; disabled"), "");
         assert_eq!(strip_ini_comment("  ; disabled").trim(), "");
         assert_eq!(strip_ini_comment("host ; trailing"), "host ; trailing");
+        assert_eq!(strip_ini_comment("host # trailing"), "host ");
+        assert_eq!(strip_ini_comment("host1#comment"), "host1");
         assert_eq!(
-            strip_ini_comment("host # trailing"),
-            "host "
+            strip_ini_comment("var=\"/x#y\""),
+            "var=\"/x#y\""
         );
+        assert_eq!(strip_ini_comment("var='/x#y'"), "var='/x#y'");
     }
 
     #[test]
