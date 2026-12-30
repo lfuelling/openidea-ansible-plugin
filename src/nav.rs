@@ -124,7 +124,9 @@ fn key_values(text: &str, key: &yaml_scan::KeyLine) -> Vec<(String, usize, usize
             continue;
         }
         let indent = line.len() - line.trim_start().len();
-        if indent <= key.indent {
+        if indent < key.indent
+            || (indent == key.indent && !line.trim_start().starts_with("- "))
+        {
             break;
         }
         let Some(rest) = line.trim_start().strip_prefix("- ") else {
@@ -177,9 +179,13 @@ pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<Handle
             if key.key != "handlers" {
                 continue;
             }
+            let key_col = key.key_start.saturating_sub(starts[key.line]);
             let end = keys
                 .iter()
-                .find(|k| k.line > key.line && k.indent <= key.indent)
+                .find(|k| {
+                    k.line > key.line
+                        && k.key_start.saturating_sub(starts[k.line]) <= key_col
+                })
                 .map(|k| k.line)
                 .unwrap_or(lines.len());
             ranges.push((key.line + 1, end));
@@ -750,6 +756,21 @@ mod tests {
         let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["Restart web", "Reload service"]);
     }
+
+    #[test]
+    fn same_indent_block_sequences_are_parsed() {
+        let refs = handler_refs("notify:\n- Restart web\n");
+        assert_eq!(refs[0].name, "Restart web");
+        let handlers = parse_handlers(
+            "handlers:\n- name: Restart web\n  debug:\n    msg: hi\n",
+            "/p/site.yml",
+            false,
+        );
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0].name, "Restart web");
+        let roles = role_refs("roles:\n- web\n");
+        assert_eq!(roles[0].name, "web");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,7 +935,9 @@ pub fn role_refs(text: &str) -> Vec<RoleRef> {
                 continue;
             }
             let indent = code.len() - code.trim_start().len();
-            if indent <= key.indent {
+            if indent < key.indent
+                || (indent == key.indent && !code.trim_start().starts_with("- "))
+            {
                 break;
             }
             if let Some(rest) = code.trim_start().strip_prefix("- ") {
