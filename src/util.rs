@@ -122,16 +122,27 @@ pub fn dotted_word_at(text: &str, at: Position) -> Option<(usize, usize, String)
 pub fn strip_comment(line: &str) -> &str {
     let mut single = false;
     let mut double = false;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' if !double => single = !single,
-            b'"' if !single => double = !double,
-            b'#' if !single && !double => return &line[..i],
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if double && escaped {
+            escaped = false;
+            continue;
+        }
+        if double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '#' if !single
+                && !double
+                && (i == 0 || line[..i].chars().next_back().is_some_and(char::is_whitespace)) =>
+            {
+                return &line[..i];
+            }
             _ => {}
         }
-        i += 1;
     }
     line
 }
@@ -202,6 +213,11 @@ mod tests {
     fn comments_only_count_outside_quotes() {
         assert_eq!(strip_comment("a: 'x # y' # z").trim_end(), "a: 'x # y'");
         assert_eq!(strip_comment("a: b"), "a: b");
+        assert_eq!(strip_comment("url: http://x/#frag"), "url: http://x/#frag");
+        assert_eq!(
+            strip_comment("msg: \"a \\\" # b\" # tail").trim_end(),
+            "msg: \"a \\\" # b\""
+        );
     }
 
     #[test]
