@@ -1217,14 +1217,24 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
     };
     let mut params: Vec<ParamDoc> = Vec::new();
     if let Some(options) = keys.iter().find(|k| k.indent == top && k.key == "options") {
+        let options_end = keys
+            .iter()
+            .find(|k| k.line > options.line && k.indent <= options.indent)
+            .map(|k| k.line)
+            .unwrap_or(usize::MAX);
         let option_indent = keys
             .iter()
-            .filter(|k| k.indent > options.indent && k.line > options.line)
+            .filter(|k| {
+                k.indent > options.indent && k.line > options.line && k.line < options_end
+            })
             .map(|k| k.indent)
             .min()
             .unwrap_or(options.indent + 2);
         for (i, key) in keys.iter().enumerate() {
-            if key.line <= options.line || key.indent != option_indent {
+            if key.line <= options.line
+                || key.line >= options_end
+                || key.indent != option_indent
+            {
                 continue;
             }
             if params.iter().any(|p| &p.name == &key.key) {
@@ -1235,7 +1245,7 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
                 ..ParamDoc::default()
             };
             for field in keys.iter().skip(i + 1) {
-                if field.indent <= option_indent {
+                if field.line >= options_end || field.indent <= option_indent {
                     break;
                 }
                 match field.key.as_str() {
@@ -1328,6 +1338,35 @@ mod tests {
         assert!(dest.required);
         assert_eq!(dest.ty, "path");
         assert!(dest.description.contains("Destination path"));
+    }
+
+    #[test]
+    fn python_module_options_stop_at_next_section() {
+        let source = r#"
+DOCUMENTATION = r'''
+module: widget
+short_description: Manage widgets
+options:
+  name:
+    description: Widget name.
+    type: str
+attributes:
+  action:
+    description: Not a parameter.
+  async:
+    description: Also not a parameter.
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        assert!(doc.param("name").is_some());
+        assert!(doc.param("action").is_none());
+        assert!(doc.param("async").is_none());
     }
 
     #[test]
