@@ -47,10 +47,9 @@ pub struct Structure {
     pub module_sources: Vec<(String, Option<String>)>,
 }
 
-fn push_unique(vec: &mut Vec<String>, path: String) {
-    if !vec.contains(&path) {
-        vec.push(path);
-    }
+fn dedup_preserve(vec: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    vec.retain(|item| seen.insert(item.clone()));
 }
 
 fn push_module(structure: &mut Structure, path: String, base: Option<String>) {
@@ -175,9 +174,9 @@ impl Structure {
         for path in &yaml {
             let rel = display_path(&root, path);
             if has_path_segment(&rel, "group_vars") {
-                push_unique(&mut s.group_vars, path.clone());
+                s.group_vars.push(path.clone());
             } else if has_path_segment(&rel, "host_vars") {
-                push_unique(&mut s.host_vars, path.clone());
+                s.host_vars.push(path.clone());
             } else if let Some(pos) = rel.split('/').position(|part| part == "roles")
                 && let Some(category) = rel.split('/').nth(pos + 2)
                 && matches!(
@@ -203,15 +202,15 @@ impl Structure {
                         });
                     let role = &mut s.roles[idx];
                     match category {
-                        "defaults" => push_unique(&mut role.defaults, path.clone()),
-                        "vars" => push_unique(&mut role.vars, path.clone()),
-                        "tasks" => push_unique(&mut role.tasks, path.clone()),
-                        "handlers" => push_unique(&mut role.handlers, path.clone()),
-                        _ => push_unique(&mut role.templates, path.clone()),
+                        "defaults" => role.defaults.push(path.clone()),
+                        "vars" => role.vars.push(path.clone()),
+                        "tasks" => role.tasks.push(path.clone()),
+                        "handlers" => role.handlers.push(path.clone()),
+                        _ => role.templates.push(path.clone()),
                     }
                 }
             } else if has_path_segment(&rel, "molecule") {
-                push_unique(&mut s.molecule, path.clone());
+                s.molecule.push(path.clone());
             }
             let root_role_file = root_is_role
                 && matches!(
@@ -222,10 +221,21 @@ impl Structure {
                 && is_playbook_candidate(&rel)
                 && (rel.ends_with(".yml") || rel.ends_with(".yaml"))
             {
-                push_unique(&mut s.playbooks, path.clone());
+                s.playbooks.push(path.clone());
             }
         }
         s.yaml_files = yaml;
+        dedup_preserve(&mut s.group_vars);
+        dedup_preserve(&mut s.host_vars);
+        dedup_preserve(&mut s.playbooks);
+        dedup_preserve(&mut s.molecule);
+        for role in &mut s.roles {
+            dedup_preserve(&mut role.defaults);
+            dedup_preserve(&mut role.vars);
+            dedup_preserve(&mut role.tasks);
+            dedup_preserve(&mut role.handlers);
+            dedup_preserve(&mut role.templates);
+        }
 
         // The project root itself may be a role (tasks/main.yml next to meta/main.yml).
         let root_name = root
@@ -253,7 +263,7 @@ impl Structure {
                     "templates" => &mut role.templates,
                     _ => continue,
                 };
-                push_unique(target, path.clone());
+                target.push(path.clone());
             }
             if !role.tasks.is_empty() {
                 s.roles.push(role);
@@ -271,22 +281,26 @@ impl Structure {
                 for path in found {
                     let rel = display_path(&root, &path);
                     if has_path_segment(&rel, "group_vars") {
-                        push_unique(&mut s.group_vars, path);
+                        s.group_vars.push(path);
                     } else if has_path_segment(&rel, "host_vars") {
-                        push_unique(&mut s.host_vars, path);
+                        s.host_vars.push(path);
                     } else {
-                        push_unique(&mut s.inventories, path);
+                        s.inventories.push(path);
                     }
                 }
             }
         }
+        dedup_preserve(&mut s.group_vars);
+        dedup_preserve(&mut s.host_vars);
+        dedup_preserve(&mut s.inventories);
         for pattern in ["**/templates/**", "**/*.j2", "**/*.jinja", "**/*.jinja2"] {
             if let Ok(found) = project.find_files(pattern, 2000) {
                 for path in found {
-                    push_unique(&mut s.templates, path);
+                    s.templates.push(path);
                 }
             }
         }
+        dedup_preserve(&mut s.templates);
         for pattern in [
             "**/requirements.yml",
             "**/requirements.yaml",
@@ -296,6 +310,7 @@ impl Structure {
                 s.requirements.extend(found);
             }
         }
+        dedup_preserve(&mut s.requirements);
 
         // Collection and local modules, for documentation and completion.
         if let Ok(found) = project.find_files("**/plugins/modules/**/*.py", 3000) {
@@ -310,6 +325,9 @@ impl Structure {
                 push_module(&mut s, path, None);
             }
         }
+        let mut seen_modules = std::collections::HashSet::new();
+        s.module_sources
+            .retain(|(path, _)| seen_modules.insert(path.clone()));
 
         s.roles.sort_by(|a, b| a.name.cmp(&b.name));
         s.collections.sort_by(|a, b| a.fqcn().cmp(&b.fqcn()));
