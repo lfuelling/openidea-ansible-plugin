@@ -443,6 +443,20 @@ fn key_column(starts: &[usize], key: &yaml_scan::KeyLine) -> usize {
 /// Returns the module, the column of its key and the line of its key.
 /// Keys on the current line are excluded so editing a module key itself does
 /// not look like parameter completion inside that module.
+fn is_data_mapping_key(name: &str) -> bool {
+    matches!(
+        name,
+        "vars"
+            | "vars_files"
+            | "vars_prompt"
+            | "environment"
+            | "args"
+            | "loop_control"
+            | "module_defaults"
+            | "defaults"
+    )
+}
+
 fn enclosing_module<'a>(
     text: &str,
     offset: usize,
@@ -463,7 +477,15 @@ fn enclosing_module<'a>(
         {
             stack.pop();
         }
-        stack.push((key, indent, registry.find(&key.key)));
+        let in_data_mapping = stack.iter().any(|(key, _, module)| {
+            module.is_none() && is_data_mapping_key(&key.key)
+        });
+        let module = if in_data_mapping {
+            None
+        } else {
+            registry.find(&key.key)
+        };
+        stack.push((key, indent, module));
     }
     stack
         .iter()
@@ -3064,6 +3086,21 @@ mod tests {
         assert!(range.markdown.contains("range(stop)"));
         let length = HoverProvider::hover(&mut plugin, &doc, position_of(text, "length")).unwrap();
         assert!(length.markdown.contains("number of items"));
+    }
+
+    #[test]
+    fn enclosing_module_ignores_data_mapping_keys() {
+        let registry = modules::ModuleRegistry::new();
+        let text = "vars:\n  user:\n    name: bob\n    \n";
+        let offset = text.find("    name").unwrap();
+        assert!(enclosing_module(text, offset, &registry).is_none());
+        let task = "- copy:\n    dest: /tmp/x\n    \n";
+        let offset = task.find("    dest").unwrap();
+        assert_eq!(
+            enclosing_module(task, offset, &registry)
+                .map(|(module, _, _)| module.name.as_str()),
+            Some("copy")
+        );
     }
 
     #[test]
