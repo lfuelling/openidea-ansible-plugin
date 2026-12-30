@@ -1294,7 +1294,10 @@ impl AnsiblePlugin {
             .unwrap_or_else(|| "ansible-lint".to_string());
         let mut args = vec!["-f".to_string(), "json".to_string()];
         if let Some(target) = &target {
-            args.push(safe_path_arg(util::display_path(&root, target)));
+            let target = util::display_path(&root, target);
+            if !target.is_empty() {
+                args.push(safe_path_arg(target));
+            }
         }
         let output = project.run_process(&executable, &args, None)?;
         let issues = match lint::parse_json(&output.stdout) {
@@ -4295,6 +4298,32 @@ mod tests {
         assert!(mock.diagnostics().get("/p/site.yml").is_none_or(|d| d.is_empty()));
         let err = plugin.run_command("ansible.lint", &ctx, None).unwrap_err();
         assert!(err.to_string().contains("config error"));
+    }
+
+    #[test]
+    fn lint_with_project_root_target_lints_the_whole_project() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "process:ansible-lint",
+        ]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/site.yml", "- hosts: all\n");
+        mock.select_paths(&["/p"]);
+        mock.on_process("ansible-lint", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "[]".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        plugin.run_command("ansible.lint", &ctx, None).unwrap();
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].args, vec!["-f", "json"]);
     }
 
     #[test]
