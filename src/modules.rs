@@ -756,17 +756,23 @@ impl ModuleDoc {
             out.push_str(
                 "| Parameter | Type | Required | Default | Description |\n|---|---|---|---|---|\n",
             );
+            let cell = |value: &str| {
+                value
+                    .replace("\r\n", "<br>")
+                    .replace('\n', "<br>")
+                    .replace('|', "\\|")
+            };
             for p in &self.params {
                 out.push_str(&format!(
                     "| `{}` | {} | {} | {} | {} |\n",
-                    p.name,
-                    p.ty,
+                    cell(&p.name),
+                    cell(&p.ty),
                     if p.required { "yes" } else { "" },
                     p.default
                         .as_deref()
-                        .map(|d| format!("`{d}`"))
+                        .map(|d| format!("`{}`", cell(d)))
                         .unwrap_or_default(),
-                    p.description
+                    cell(&p.description)
                 ));
             }
         }
@@ -1650,6 +1656,19 @@ options:
         assert!(cleaned.contains("`module`"));
         assert!(!cleaned.contains("P("));
         assert!(!cleaned.contains("R("));
+    }
+
+    #[test]
+    fn markdown_table_escapes_pipes_and_newlines() {
+        let json = r#"{"ansible.builtin.copy":{"doc":{"module":"ansible.builtin.copy","short_description":"Copy","options":{"dest":{"description":["First line.","Second | line."],"type":"path"}}}}}"#;
+        let doc = ModuleDoc::from_ansible_doc_json("copy", json).unwrap();
+        let rendered = doc.render();
+        assert!(rendered.contains("First line.<br><br>Second \\| line."));
+        let row = rendered
+            .lines()
+            .find(|line| line.starts_with("| `dest`"))
+            .unwrap();
+        assert_eq!(row.matches(" | ").count(), 4);
     }
 
     #[test]
