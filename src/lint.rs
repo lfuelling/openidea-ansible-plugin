@@ -83,7 +83,18 @@ pub fn parse_text(output: &str) -> Vec<LintIssue> {
         {
             continue;
         }
-        let mut parts = line.splitn(4, ':');
+        let bytes = line.as_bytes();
+        let drive = if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            &line[..2]
+        } else {
+            ""
+        };
+        let body = &line[drive.len()..];
+        let mut parts = body.splitn(4, ':');
         let (Some(file), Some(line_no), Some(third)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
@@ -96,12 +107,12 @@ pub fn parse_text(output: &str) -> Vec<LintIssue> {
             None => (1, third.trim()),
         };
         let (rule, message) = rest.split_once(' ').unwrap_or(("ansible-lint", rest));
-        let file = file.trim();
-        if !file.contains('.') && !file.contains('/') {
+        let file = format!("{drive}{}", file.trim());
+        if !file.contains('.') && !file.contains('/') && !file.contains('\\') {
             continue;
         }
         out.push(LintIssue {
-            file: Some(file.to_string()),
+            file: Some(file),
             line: line_no.parse().unwrap_or(1),
             column,
             rule: rule.trim().to_string(),
@@ -143,5 +154,11 @@ mod tests {
         assert_eq!(issues[0].line, 3);
         assert_eq!(issues[0].column, 5);
         assert_eq!(issues[0].rule, "name[play]");
+        let out = r"C:\project\site.yml:4:2: yaml[syntax] Bad YAML";
+        let issues = parse(out);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].file.as_deref(), Some(r"C:\project\site.yml"));
+        assert_eq!(issues[0].line, 4);
+        assert_eq!(issues[0].column, 2);
     }
 }
