@@ -464,9 +464,10 @@ pub fn references(text: &str) -> Vec<VarRef> {
             continue;
         }
         let value = k.value.trim();
-        if value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        if !value.contains('.')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && !value.chars().next().unwrap_or('0').is_ascii_digit()
         {
             let start = k.value_start + (k.value.len() - k.value.trim_start().len());
@@ -596,6 +597,13 @@ mod tests {
         let refs = references("when: foo is defined and bar > 1\n");
         let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["foo", "bar"]);
+    }
+
+    #[test]
+    fn bare_dotted_references_are_not_duplicated() {
+        let refs = references("when: foo.bar\n");
+        let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["foo"]);
     }
 
     #[test]

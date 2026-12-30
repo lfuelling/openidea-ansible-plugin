@@ -203,6 +203,9 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
     let mut words: Vec<String> = Vec::new();
     let mut expect_def = false;
     let mut in_for = false;
+    let mut assign_targets = false;
+    let mut with_mode = false;
+    let mut depth = 0i32;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
@@ -234,6 +237,15 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
         if b == b'#' {
             break;
         }
+        if b.is_ascii_digit() {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            prev = Some('n');
+            continue;
+        }
         if is_ident_start(b) {
             let start = i;
             while i < bytes.len() && is_ident(bytes[i]) {
@@ -242,7 +254,6 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
             let word = &content[start..i];
             let after_dot = prev == Some('.');
             let after_pipe = prev == Some('|');
-            let is_number = word.as_bytes()[0].is_ascii_digit();
             let is_def = expect_def
                 || (in_for && words.iter().any(|w| w == "for") && !words.iter().any(|w| w == "in"));
             if is_def && !is_keyword(word) {
@@ -251,7 +262,7 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
                     start: span.content_start + start,
                     end: span.content_start + i,
                 });
-            } else if !after_dot && !after_pipe && !is_keyword(word) && !is_number {
+            } else if !after_dot && !after_pipe && !is_keyword(word) {
                 info.refs.push(Name {
                     name: word.to_string(),
                     start: span.content_start + start,
@@ -262,10 +273,18 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
                 if word == "for" {
                     in_for = true;
                     expect_def = true;
+                    assign_targets = false;
+                    with_mode = false;
                 } else if word == "in" {
                     expect_def = false;
-                } else if word == "set" || word == "with" {
+                } else if word == "set" {
                     expect_def = true;
+                    assign_targets = true;
+                    with_mode = false;
+                } else if word == "with" {
+                    expect_def = true;
+                    assign_targets = true;
+                    with_mode = true;
                 } else if expect_def {
                     expect_def = false;
                 }
@@ -274,8 +293,19 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
             prev = Some('w');
             continue;
         }
-        if b == b'=' && span.kind == SpanKind::Statement {
-            expect_def = false;
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b',' if span.kind == SpanKind::Statement && depth == 0 && assign_targets => {
+                expect_def = true;
+            }
+            b'=' if span.kind == SpanKind::Statement => {
+                expect_def = false;
+                if !with_mode {
+                    assign_targets = false;
+                }
+            }
+            _ => {}
         }
         prev = Some(b as char);
         i += 1;
@@ -668,6 +698,22 @@ mod tests {
         let text = "one {{ x }} two";
         let ranges = outside(text, &spans(text));
         assert_eq!(ranges, vec![(0, 3), (12, 15)]);
+    }
+
+    #[test]
+    fn numeric_literals_and_multi_target_assignments() {
+        let info = analyze("{{ 0xff }} {{ 1_000 }} {{ 1e5 }}");
+        assert!(info.refs.is_empty());
+        let info = analyze("{% set a, b = 1, 2 %}");
+        assert_eq!(
+            info.defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let info = analyze("{% with a=1, b=2 %}");
+        assert_eq!(
+            info.defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
     }
 
     #[test]
