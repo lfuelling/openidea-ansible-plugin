@@ -36,11 +36,11 @@ pub fn file_kind(path: &str) -> FileKind {
     let name = p.rsplit('/').next().unwrap_or(&p);
     if p.contains("/group_vars/")
         || p.contains("/host_vars/")
-        || p.contains("/roles/") && (p.contains("/defaults/") || p.contains("/vars/"))
+        || p.contains("/defaults/")
+        || p.contains("/vars/")
         || name == "vars.yml"
         || name == "vars.yaml"
         || name.starts_with("vars.")
-        || name == "main.yml" && p.contains("/defaults/")
     {
         FileKind::Vars
     } else if p.contains("/inventory/")
@@ -723,6 +723,16 @@ mod tests {
             keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
             vec!["script", "next"]
         );
+    }
+
+    #[test]
+    fn root_role_vars_and_defaults_directories_are_variable_files() {
+        assert_eq!(file_kind("/p/vars/main.yml"), FileKind::Vars);
+        assert_eq!(file_kind("/p/vars/other.yml"), FileKind::Vars);
+        assert_eq!(file_kind("/p/defaults/other.yml"), FileKind::Vars);
+        let defs = definitions("a: 1\n", "/p/vars/other.yml");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "a");
     }
 
     #[test]
