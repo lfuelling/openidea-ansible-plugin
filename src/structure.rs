@@ -215,7 +215,7 @@ impl Structure {
             let root_role_file = root_is_role
                 && matches!(
                     rel.split('/').next(),
-                    Some("defaults" | "vars" | "tasks" | "handlers" | "templates")
+                    Some("defaults" | "vars" | "tasks" | "handlers" | "templates" | "meta" | "files")
                 );
             if !root_role_file
                 && is_playbook_candidate(&rel)
@@ -495,6 +495,21 @@ mod tests {
         assert!(root_role.templates.contains(&"/p/templates/base.j2".to_string()));
         let web = structure.roles.iter().find(|r| r.name == "web").unwrap();
         assert!(web.templates.contains(&"/p/roles/web/templates/app.j2".to_string()));
+    }
+
+    #[test]
+    fn root_role_metadata_and_files_are_not_playbooks() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/tasks/main.yml", "- debug:\n");
+        mock.add_file("/p/meta/main.yml", "galaxy_info: {}\n");
+        mock.add_file("/p/files/data.yml", "a: 1\n");
+        mock.add_file("/p/site.yml", "- hosts: all\n");
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure::detect(&project).unwrap();
+        assert!(structure.playbooks.contains(&"/p/site.yml".to_string()));
+        assert!(!structure.playbooks.contains(&"/p/meta/main.yml".to_string()));
+        assert!(!structure.playbooks.contains(&"/p/files/data.yml".to_string()));
     }
 
     #[test]
