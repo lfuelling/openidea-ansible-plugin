@@ -115,7 +115,7 @@ const JINJA_KEYWORD: (&str, &str) = ("#cf8e6d", "#0033b3");
 const JINJA_STRING: (&str, &str) = ("#6aab73", "#067d17");
 const JINJA_NUMBER: (&str, &str) = ("#2aacb8", "#1750eb");
 const JINJA_OPERATOR: (&str, &str) = ("#bcbec4", "#080808");
-const JINJA_VARIABLE: (&str, &str) = ("#bcbec4", "#080808");
+const JINJA_VARIABLE: (&str, &str) = ("#c586c0", "#7a3e9d");
 const JINJA_FILTER: (&str, &str) = ("#56a8f5", "#00627a");
 const JINJA_COMMENT: (&str, &str) = ("#7a7e85", "#8c8c8c");
 
@@ -3800,35 +3800,30 @@ impl SyntaxDecorations for AnsiblePlugin {
             jinja::TokenClass::Comment => JINJA_COMMENT,
             jinja::TokenClass::Filter => JINJA_FILTER,
         };
-        if !doc.language.eq_ignore_ascii_case("jinja")
-            && !doc.language.eq_ignore_ascii_case("jinja2")
-            && !doc.language.eq_ignore_ascii_case("j2")
-        {
-            let mut jinja_marks = |start: usize, end: usize, color: (&str, &str)| {
-                if marks.len() < 4000 {
-                    marks.push(SyntaxMark::colored(
-                        util::range(&text, &starts, start, end),
-                        color.0,
-                        color.1,
-                    ));
-                }
-            };
-            for span in jinja::spans(&text) {
-                for token in jinja::block_tokens(&text, span) {
-                    jinja_marks(token.start, token.end, jinja_color(token.class));
-                }
+        let mut jinja_marks = |start: usize, end: usize, color: (&str, &str)| {
+            if marks.len() < 4000 {
+                marks.push(SyntaxMark::colored(
+                    util::range(&text, &starts, start, end),
+                    color.0,
+                    color.1,
+                ));
             }
-            for (start, end) in yaml_scan::jinja_expression_ranges(&text) {
-                for token in jinja::expression_tokens(&text, start, end) {
-                    jinja_marks(token.start, token.end, jinja_color(token.class));
-                }
+        };
+        for span in jinja::spans(&text) {
+            for token in jinja::block_tokens(&text, span) {
+                jinja_marks(token.start, token.end, jinja_color(token.class));
             }
-            for reference in yaml_scan::references(&text) {
-                jinja_marks(reference.start, reference.end, JINJA_VARIABLE);
+        }
+        for (start, end) in yaml_scan::jinja_expression_ranges(&text) {
+            for token in jinja::expression_tokens(&text, start, end) {
+                jinja_marks(token.start, token.end, jinja_color(token.class));
             }
-            for def in jinja::analyze(&text).defs {
-                jinja_marks(def.start, def.end, JINJA_VARIABLE);
-            }
+        }
+        for reference in yaml_scan::references(&text) {
+            jinja_marks(reference.start, reference.end, JINJA_VARIABLE);
+        }
+        for def in jinja::analyze(&text).defs {
+            jinja_marks(def.start, def.end, JINJA_VARIABLE);
         }
         let _ = host::set_styled_decorations(&doc.path, "ansible-missing-modules", &missing);
         marks
