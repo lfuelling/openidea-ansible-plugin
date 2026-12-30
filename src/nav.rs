@@ -380,6 +380,14 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
+fn within_project_root(root: &str, candidate: &str) -> bool {
+    let root = normalize_path(root);
+    if root == "/" {
+        return true;
+    }
+    candidate == root || candidate.starts_with(&format!("{root}/"))
+}
+
 pub fn resolve_file_ref(
     project: &Project,
     structure: &Structure,
@@ -397,10 +405,9 @@ pub fn resolve_file_ref(
     }
     if value.starts_with('/') {
         let candidate = normalize_path(value);
-        return project
-            .exists(&candidate)
-            .unwrap_or(false)
-            .then_some(candidate);
+        return (within_project_root(&structure.root, &candidate)
+            && project.exists(&candidate).unwrap_or(false))
+        .then_some(candidate);
     }
     let current = parent_dir(doc_path).to_string();
     let root = structure.root.trim_end_matches('/').to_string();
@@ -474,15 +481,16 @@ pub fn resolve_file_ref(
     }
     for dir in dirs {
         let candidate = normalize_path(&format!("{}/{}", dir.trim_end_matches('/'), value));
-        if project.exists(&candidate).unwrap_or(false) {
+        if within_project_root(&structure.root, &candidate)
+            && project.exists(&candidate).unwrap_or(false)
+        {
             return Some(candidate);
         }
     }
     let candidate = normalize_path(&format!("{}/{}", root, value));
-    project
-        .exists(&candidate)
-        .unwrap_or(false)
-        .then_some(candidate)
+    (within_project_root(&structure.root, &candidate)
+        && project.exists(&candidate).unwrap_or(false))
+    .then_some(candidate)
 }
 
 fn is_data_mapping_key(name: &str) -> bool {
@@ -1002,6 +1010,44 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn file_references_cannot_escape_project_root() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/etc/passwd", "root");
+        mock.add_file("/p/ok.yml", "x: 1\n");
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure {
+            root: "/p".into(),
+            ..Structure::default()
+        };
+        let absolute = FileRef {
+            value: "/etc/passwd".into(),
+            start: 0,
+            end: 0,
+            kind: FileRefKind::File,
+        };
+        assert!(resolve_file_ref(&project, &structure, "/p/site.yml", &absolute).is_none());
+        let relative = FileRef {
+            value: "../etc/passwd".into(),
+            start: 0,
+            end: 0,
+            kind: FileRefKind::File,
+        };
+        assert!(resolve_file_ref(&project, &structure, "/p/site.yml", &relative).is_none());
+        let inside = FileRef {
+            value: "ok.yml".into(),
+            start: 0,
+            end: 0,
+            kind: FileRefKind::File,
+        };
+        assert_eq!(
+            resolve_file_ref(&project, &structure, "/p/site.yml", &inside).as_deref(),
+            Some("/p/ok.yml")
+        );
     }
 
     #[test]
