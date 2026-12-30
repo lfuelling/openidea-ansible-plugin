@@ -92,15 +92,16 @@ fn collection_identity(project: &Project, root: &str) -> Option<(String, String)
 }
 
 fn add_collection(structure: &mut Structure, project: &Project, root: &str) -> Option<String> {
+    if let Some(existing) = structure.collections.iter().find(|c| c.path == root) {
+        return Some(existing.fqcn());
+    }
     let (namespace, name) = collection_identity(project, root)?;
     let fqcn = format!("{namespace}.{name}");
-    if !structure.collections.iter().any(|c| c.path == root) {
-        structure.collections.push(Collection {
-            namespace,
-            name,
-            path: root.to_string(),
-        });
-    }
+    structure.collections.push(Collection {
+        namespace,
+        name,
+        path: root.to_string(),
+    });
     Some(fqcn)
 }
 
