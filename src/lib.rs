@@ -457,15 +457,15 @@ fn is_data_mapping_key(name: &str) -> bool {
     )
 }
 
-fn enclosing_module<'a>(
+fn enclosing_module_key(
     text: &str,
     offset: usize,
-    registry: &'a modules::ModuleRegistry,
-) -> Option<(&'a modules::ModuleDoc, usize, usize)> {
+    is_module_name: impl Fn(&str) -> bool,
+) -> Option<(String, usize, usize)> {
     let starts = line_starts(text);
     let line = util::line_of(&starts, offset);
     let keys = yaml_scan::scan_keys(text);
-    let mut stack: Vec<(&yaml_scan::KeyLine, usize, Option<&'a modules::ModuleDoc>)> = Vec::new();
+    let mut stack: Vec<(&yaml_scan::KeyLine, usize, Option<&str>)> = Vec::new();
     for key in &keys {
         if key.line >= line || key.key_start >= offset {
             break;
@@ -480,17 +480,19 @@ fn enclosing_module<'a>(
         let in_data_mapping = stack.iter().any(|(key, _, module)| {
             module.is_none() && is_data_mapping_key(&key.key)
         });
-        let module = if in_data_mapping {
+        let module = if in_data_mapping || !is_module_name(&key.key) {
             None
         } else {
-            registry.find(&key.key)
+            Some(key.key.as_str())
         };
         stack.push((key, indent, module));
     }
     stack
         .iter()
         .rev()
-        .find_map(|(key, indent, module)| module.map(|m| (m, *indent, key.line)))
+        .find_map(|(key, indent, module)| {
+            module.map(|name| (name.to_string(), *indent, key.line))
+        })
 }
 
 /// Whether a key looks like an Ansible module FQCN (`namespace.collection.module`),
@@ -810,6 +812,37 @@ impl AnsiblePlugin {
                 .installed_modules
                 .as_ref()
                 .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
+    }
+
+    fn module_doc_for_key(
+        &mut self,
+        key: &str,
+        project: Option<&Project>,
+        allow_slow: bool,
+    ) -> Option<modules::ModuleDoc> {
+        let lower = key.to_ascii_lowercase();
+        let builtins;
+        let registry = match self.cache.as_ref() {
+            Some(cache) => &cache.modules,
+            None => {
+                builtins = modules::ModuleRegistry::new();
+                &builtins
+            }
+        };
+        if let Some(doc) = registry.find(key).cloned() {
+            return Some(doc);
+        }
+        if let Some(doc) = self.doc_cache.get(&lower) {
+            return Some(doc.clone());
+        }
+        if self
+            .installed_modules
+            .as_ref()
+            .is_some_and(|installed| installed.contains(&lower))
+        {
+            return self.resolve_module_doc(key, project, allow_slow);
+        }
+        None
     }
 
     fn module_doc_url_for(&self, name: &str) -> Option<String> {
@@ -1645,8 +1678,8 @@ impl Providers for AnsiblePlugin {
             Choices(modules::ModuleDoc, String),
             Module,
         }
-        let choice = if jinja {
-            Choice::Variable
+        let module_key = if jinja {
+            None
         } else {
             let builtins;
             let registry = match self.cache.as_ref() {
@@ -1656,27 +1689,43 @@ impl Providers for AnsiblePlugin {
                     &builtins
                 }
             };
-            if let Some((module, module_indent, module_line)) =
-                enclosing_module(&doc.text, offset, registry)
-            {
+            let installed = self.installed_modules.as_ref();
+            enclosing_module_key(&doc.text, offset, |name| {
+                registry.find(name).is_some()
+                    || installed
+                        .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
+            })
+        };
+        let project = host::project_of(&doc.path);
+        let module_doc = module_key.as_ref().and_then(|(key, _, _)| {
+            self.module_doc_for_key(key, project.as_ref(), true)
+        });
+        let choice = if jinja {
+            Choice::Variable
+        } else if let Some((_, module_indent, module_line)) = module_key {
+            if let Some(module) = module_doc {
                 if after_colon {
                     if let Some(key) = &current_key
                         && module
                             .param(&key.key)
                             .is_some_and(|p| !p.choices.is_empty())
                     {
-                        Choice::Choices(module.clone(), key.key.clone())
+                        Choice::Choices(module, key.key.clone())
                     } else {
                         Choice::Variable
                     }
                 } else {
-                    Choice::Parameter(module.clone(), module_indent, module_line)
+                    Choice::Parameter(module, module_indent, module_line)
                 }
             } else if dash || !colonish {
                 Choice::Module
             } else {
                 Choice::Variable
             }
+        } else if dash || !colonish {
+            Choice::Module
+        } else {
+            Choice::Variable
         };
         let items = match choice {
             Choice::Variable => self.variable_completions(doc, prefix),
@@ -2272,6 +2321,25 @@ impl HoverProvider for AnsiblePlugin {
         if let Some(project) = &project {
             let _ = self.ensure_cache(project, false);
         }
+        let enclosing_key = {
+            let builtins;
+            let registry = match self.cache.as_ref() {
+                Some(cache) => &cache.modules,
+                None => {
+                    builtins = modules::ModuleRegistry::new();
+                    &builtins
+                }
+            };
+            let installed = self.installed_modules.as_ref();
+            enclosing_module_key(&doc.text, offset, |name| {
+                registry.find(name).is_some()
+                    || installed
+                        .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
+            })
+        };
+        let enclosing_doc = enclosing_key
+            .as_ref()
+            .and_then(|(key, _, _)| self.module_doc_for_key(key, project.as_ref(), true));
         let (module_candidate, param_candidate, inside_module) = {
             let builtins;
             let registry = match self.cache.as_ref() {
@@ -2311,14 +2379,14 @@ impl HoverProvider for AnsiblePlugin {
                     None
                 }
             });
-            let enclosing = enclosing_module(&doc.text, offset, registry);
-            let param_candidate = enclosing.as_ref().and_then(|(module, _, module_line)| {
+            let param_candidate = enclosing_doc.as_ref().and_then(|module| {
+                let (_, _, module_line) = enclosing_key.as_ref()?;
                 (is_key_range(&doc.text, start, end)
                     && module.param(&word).is_some()
                     && task_module_calls.iter().any(|key| key.line == *module_line))
                 .then(|| module.fqcn.clone())
             });
-            (module_candidate, param_candidate, enclosing.is_some())
+            (module_candidate, param_candidate, enclosing_doc.is_some())
         };
         if let Some(candidate) = module_candidate
             && let Some(module) = self.resolve_module_doc(&candidate, project.as_ref(), true)
@@ -3091,16 +3159,49 @@ mod tests {
     #[test]
     fn enclosing_module_ignores_data_mapping_keys() {
         let registry = modules::ModuleRegistry::new();
+        let is_module = |name: &str| registry.find(name).is_some();
         let text = "vars:\n  user:\n    name: bob\n    \n";
         let offset = text.find("    name").unwrap();
-        assert!(enclosing_module(text, offset, &registry).is_none());
+        assert!(enclosing_module_key(text, offset, is_module).is_none());
         let task = "- copy:\n    dest: /tmp/x\n    \n";
         let offset = task.find("    dest").unwrap();
         assert_eq!(
-            enclosing_module(task, offset, &registry)
-                .map(|(module, _, _)| module.name.as_str()),
-            Some("copy")
+            enclosing_module_key(task, offset, is_module)
+                .map(|(module, _, _)| module),
+            Some("copy".to_string())
         );
+    }
+
+    #[test]
+    fn installed_collection_modules_support_parameter_completion() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "process:ansible-doc",
+        ]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/site.yml", "- community.general.ufw:\n    \n");
+        mock.on_process("ansible-doc", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: r#"{"community.general.ufw":{"doc":{"module":"community.general.ufw","short_description":"Manage firewall","options":{"state":{"description":"State.","choices":["enabled","disabled"],"type":"str"}}}}}"#.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        plugin.activate(&Context::default()).unwrap();
+        let text = "- community.general.ufw:\n    state: enabled\n";
+        let doc = Document {
+            path: "/p/site.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let items = Providers::completion(&mut plugin, &doc, Position::new(1, 4), None);
+        assert!(items.iter().any(|item| item.label == "state"));
+        let hover = HoverProvider::hover(&mut plugin, &doc, position_of(text, "state")).unwrap();
+        assert!(hover.markdown.contains("community.general.ufw.state"));
     }
 
     #[test]
