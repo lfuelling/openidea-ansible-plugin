@@ -55,14 +55,21 @@ fn scalar_inner(text: &str, start: usize, end: usize) -> Option<(String, usize, 
     while e > s && bytes[e - 1].is_ascii_whitespace() {
         e -= 1;
     }
+    let mut single_quoted = false;
     if e - s >= 2 && (bytes[s] == b'"' || bytes[s] == b'\'') && bytes[e - 1] == bytes[s] {
+        single_quoted = bytes[s] == b'\'';
         s += 1;
         e -= 1;
     }
     if s >= e {
         return None;
     }
-    Some((text[s..e].to_string(), s, e))
+    let value = if single_quoted {
+        text[s..e].replace("''", "'")
+    } else {
+        text[s..e].to_string()
+    };
+    Some((value, s, e))
 }
 
 pub fn scalar_value(text: &str, key: &yaml_scan::KeyLine) -> Option<(String, usize, usize)> {
@@ -73,6 +80,7 @@ fn flow_list_values(text: &str, start: usize, end: usize) -> Vec<(String, usize,
     let mut out = Vec::new();
     let segment = &text[start..end];
     let mut quote: Option<u8> = None;
+    let mut escaped = false;
     let mut entry_start = 0usize;
     let bytes = segment.as_bytes();
     let push = |a: usize, b: usize, out: &mut Vec<(String, usize, usize)>| {
@@ -80,20 +88,48 @@ fn flow_list_values(text: &str, start: usize, end: usize) -> Vec<(String, usize,
             out.push(v);
         }
     };
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(q) = quote {
-            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+            if q == b'"' {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
                 quote = None;
             }
+            i += 1;
             continue;
         }
         match b {
-            b'\'' | b'"' => quote = Some(b),
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
             b',' => {
                 push(entry_start, i, &mut out);
                 entry_start = i + 1;
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
     }
     if entry_start < bytes.len() {
@@ -107,7 +143,10 @@ fn key_values(text: &str, key: &yaml_scan::KeyLine) -> Vec<(String, usize, usize
     if !key.value.is_empty() {
         let start = key.value_start;
         let end = key.value_start + key.value.len();
-        if key.value.starts_with('[') && key.value.ends_with(']') && end > start + 2 {
+        if key.value.starts_with('[') && key.value.ends_with(']') {
+            if end <= start + 2 {
+                return Vec::new();
+            }
             return flow_list_values(text, start + 1, end - 1);
         }
         return scalar_value(text, key).into_iter().collect();
@@ -492,7 +531,9 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
             if matches!(
                 short,
                 "include_tasks" | "import_tasks" | "include_vars" | "import_playbook" | "script"
-            ) && let Some((value, start, end)) = scalar_value(text, key)
+            ) && !key.value.starts_with('{')
+                && !key.value.starts_with('[')
+                && let Some((value, start, end)) = scalar_value(text, key)
             {
                 let kind = match short {
                     "include_vars" => FileRefKind::Vars,
@@ -812,6 +853,21 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn flow_lists_handle_empty_and_yaml_quotes() {
+        let refs = handler_refs("notify: []\n");
+        assert!(refs.is_empty());
+        let refs = handler_refs("notify: ['restart ''web''', 'reload, now']\n");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].name, "restart 'web'");
+        assert_eq!(refs[1].name, "reload, now");
+        let registry = ModuleRegistry::new();
+        let file_refs = file_refs("include_vars: {file: vars.yml}\n", &registry);
+        assert_eq!(file_refs.len(), 1);
+        assert_eq!(file_refs[0].value, "vars.yml");
+        assert_eq!(file_refs[0].kind, FileRefKind::Vars);
     }
 
     #[test]
