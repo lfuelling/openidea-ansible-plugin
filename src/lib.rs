@@ -605,25 +605,45 @@ fn is_key_range(text: &str, start: usize, end: usize) -> bool {
 
 fn yaml_folds(text: &str) -> Vec<FoldRange> {
     let keys = yaml_scan::scan_keys(text);
-    let mut out = Vec::new();
-    for (i, key) in keys.iter().enumerate() {
-        let mut end = key.line;
-        for next in &keys[i + 1..] {
-            if next.indent > key.indent {
-                end = end.max(next.line);
-            } else {
-                break;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut folds: Vec<(usize, FoldRange)> = Vec::new();
+    let mut previous_line = 0usize;
+    for (index, key) in keys.iter().enumerate() {
+        while stack
+            .last()
+            .is_some_and(|(indent, _)| *indent >= key.indent)
+        {
+            let (_, start_index) = stack.pop().unwrap();
+            let start = keys[start_index].line;
+            if previous_line > start {
+                folds.push((
+                    start_index,
+                    FoldRange {
+                        start_line: start as u32,
+                        end_line: previous_line as u32,
+                        kind: "region".into(),
+                    },
+                ));
             }
         }
-        if end > key.line {
-            out.push(FoldRange {
-                start_line: key.line as u32,
-                end_line: end as u32,
-                kind: "region".into(),
-            });
+        stack.push((key.indent, index));
+        previous_line = key.line;
+    }
+    while let Some((_, start_index)) = stack.pop() {
+        let start = keys[start_index].line;
+        if previous_line > start {
+            folds.push((
+                start_index,
+                FoldRange {
+                    start_line: start as u32,
+                    end_line: previous_line as u32,
+                    kind: "region".into(),
+                },
+            ));
         }
     }
-    out
+    folds.sort_by_key(|(index, _)| *index);
+    folds.into_iter().map(|(_, fold)| fold).collect()
 }
 
 fn yaml_symbols(doc: &Document, registry: &modules::ModuleRegistry) -> Vec<DocumentSymbol> {
@@ -4170,6 +4190,23 @@ mod tests {
         let locs = Providers::definition(&mut plugin, &doc, Position::new(1, 16));
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, "/p/playbooks/roles/web/defaults/main.yml");
+    }
+
+    #[test]
+    fn yaml_folds_cover_nested_keys() {
+        let text = "a:\n  b:\n    c: 1\nd: 2\n";
+        let folds = yaml_folds(text);
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.start_line == 0 && f.end_line == 2)
+        );
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.start_line == 1 && f.end_line == 2)
+        );
+        assert!(!folds.iter().any(|f| f.start_line == 2));
     }
 
     #[test]
