@@ -1002,22 +1002,54 @@ impl ModuleDoc {
                 let ty = extract_between(first, "ansible-option-type\">", "</span>")
                     .map(html_text)
                     .unwrap_or_default();
+                let description_cut = ["ansible-option-choices", "ansible-option-default"]
+                    .iter()
+                    .filter_map(|marker| second.find(marker))
+                    .min()
+                    .unwrap_or(second.len());
                 let description = html_text(
-                    second
+                    second[..description_cut]
                         .split_once('>')
                         .map(|(_, content)| content)
-                        .unwrap_or(second),
+                        .unwrap_or(&second[..description_cut]),
                 );
                 let description = description
                     .replace("Permalink to this option", "")
                     .trim()
                     .to_string();
+                let choices = second
+                    .find("ansible-option-choices")
+                    .map(|start| {
+                        let rest = &second[start..];
+                        let rest = rest.find('>').map(|p| &rest[p + 1..]).unwrap_or(rest);
+                        let end = rest
+                            .find("ansible-option-default")
+                            .unwrap_or(rest.len());
+                        extract_html_list_items(&rest[..end])
+                    })
+                    .unwrap_or_default();
+                let default = second
+                    .find("ansible-option-default")
+                    .map(|start| {
+                        let rest = &second[start..];
+                        let rest = rest.find('>').map(|p| &rest[p + 1..]).unwrap_or(rest);
+                        let end = rest
+                            .find("ansible-option-choices")
+                            .unwrap_or(rest.len());
+                        let text = html_text(&rest[..end]);
+                        text.strip_prefix("Default:")
+                            .unwrap_or(&text)
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|value| !value.is_empty());
                 params.push(ParamDoc {
                     name,
                     description,
                     required,
                     ty,
-                    ..ParamDoc::default()
+                    default,
+                    choices,
                 });
             }
         }
@@ -1034,6 +1066,27 @@ impl ModuleDoc {
             source: Some("docs.ansible.com".into()),
         })
     }
+}
+
+fn extract_html_list_items(fragment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = fragment;
+    while let Some(start) = rest.find("<li") {
+        let after = &rest[start..];
+        let Some(open_end) = after.find('>') else {
+            break;
+        };
+        let content = &after[open_end + 1..];
+        let Some(close) = content.find("</li>") else {
+            break;
+        };
+        let text = html_text(&content[..close]);
+        if !text.is_empty() {
+            out.push(text);
+        }
+        rest = &content[close + 5..];
+    }
+    out
 }
 
 fn extract_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -1559,6 +1612,16 @@ options:
         let doc = ModuleDoc::from_online_html("ansible.builtin.copy", html).unwrap();
         assert_eq!(doc.summary, "Copy files");
         assert!(doc.description.contains("@ and &lt; safely"));
+    }
+
+    #[test]
+    fn online_html_parses_default_and_choices() {
+        let html = r#"<html><head><title>ansible.builtin.copy module – Copy files — Ansible Community Documentation</title></head><body><section id="parameters"><table><tr class="row-odd"><td><div><p class="ansible-option-title"><strong>state</strong></p><p class="ansible-option-type-line"><span class="ansible-option-type">str</span></p></div></td><td><p>Desired state.</p><p class="ansible-option-choices">Choices:</p><ul class="simple"><li><p>present</p></li><li><p>absent</p></li></ul><p class="ansible-option-default">Default: present</p></td></tr></table></section></body></html>"#;
+        let doc = ModuleDoc::from_online_html("ansible.builtin.copy", html).unwrap();
+        let state = doc.param("state").unwrap();
+        assert_eq!(state.description, "Desired state.");
+        assert_eq!(state.choices, vec!["present", "absent"]);
+        assert_eq!(state.default.as_deref(), Some("present"));
     }
 
     #[test]
