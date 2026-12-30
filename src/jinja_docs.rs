@@ -243,7 +243,7 @@ pub static FILTERS: &[Doc] = &[
     Doc {
         name: "flatten",
         summary: "Flatten nested lists.",
-        details: "Flattens a list to the requested depth; the default depth is one level.",
+        details: "Flattens a list to the requested depth; by default all levels are flattened.",
         source: "Ansible built-in filter",
     },
     Doc {
