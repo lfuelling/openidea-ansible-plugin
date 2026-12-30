@@ -214,7 +214,12 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    i += 1;
+                    if i < bytes.len()
+                        && let Some(ch) = content[i..].chars().next()
+                    {
+                        i = (i + ch.len_utf8()).min(bytes.len());
+                    }
                     continue;
                 }
                 if bytes[i] == quote {
@@ -360,7 +365,12 @@ fn tokenize_expr(text: &str, start: usize, end: usize, _kind: SpanKind, out: &mu
             i += 1;
             while i < end {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(end);
+                    i += 1;
+                    if i < end
+                        && let Some(ch) = text[i..].chars().next()
+                    {
+                        i = (i + ch.len_utf8()).min(end);
+                    }
                     continue;
                 }
                 if bytes[i] == quote {
@@ -658,6 +668,20 @@ mod tests {
         let text = "one {{ x }} two";
         let ranges = outside(text, &spans(text));
         assert_eq!(ranges, vec![(0, 3), (12, 15)]);
+    }
+
+    #[test]
+    fn escaped_non_ascii_strings_do_not_panic() {
+        let text = "{{ \"\\é\" }}";
+        let tokens = block_tokens(text, spans(text)[0]);
+        assert!(
+            tokens
+                .iter()
+                .all(|token| text.is_char_boundary(token.start) && text.is_char_boundary(token.end))
+        );
+        let bare = "\"\\é\"";
+        let tokens = expression_tokens(bare, 0, bare.len());
+        assert!(!tokens.is_empty());
     }
 
     #[test]
