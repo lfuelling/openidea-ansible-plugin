@@ -1405,6 +1405,35 @@ pub fn python_documentation(text: &str) -> Option<String> {
     None
 }
 
+fn unquote_yaml_scalar(value: &str) -> String {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+        return value[1..value.len() - 1].replace("''", "'");
+    }
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    match next {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        other => out.push(other),
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    value.to_string()
+}
+
 fn yaml_field_text(text: &str, key: &yaml_scan::KeyLine) -> String {
     if key.value.starts_with('|') || key.value.starts_with('>') {
         let lines: Vec<&str> = text.lines().collect();
@@ -1422,12 +1451,13 @@ fn yaml_field_text(text: &str, key: &yaml_scan::KeyLine) -> String {
         return parts.join(if key.value.starts_with('>') { " " } else { "\n" });
     }
     if !key.value.is_empty() {
-        return key.value.clone();
+        return unquote_yaml_scalar(&key.value);
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut items = Vec::new();
     for line in lines.iter().skip(key.line + 1) {
-        let trimmed = line.trim();
+        let code = crate::util::strip_comment(line);
+        let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1435,10 +1465,10 @@ fn yaml_field_text(text: &str, key: &yaml_scan::KeyLine) -> String {
         if indent <= key.indent {
             break;
         }
-        if let Some(item) = line.trim_start().strip_prefix("- ") {
+        if let Some(item) = code.trim_start().strip_prefix("- ") {
             let item = item.trim();
             if !item.is_empty() {
-                items.push(item.to_string());
+                items.push(unquote_yaml_scalar(item));
             }
         }
     }
@@ -1451,14 +1481,15 @@ fn yaml_field_list(text: &str, key: &yaml_scan::KeyLine) -> Vec<String> {
             .value
             .trim_matches(['[', ']'])
             .split(',')
-            .map(|c| c.trim().trim_matches(['\'', '"']).to_string())
+            .map(|c| unquote_yaml_scalar(c.trim()))
             .filter(|c| !c.is_empty())
             .collect();
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut items = Vec::new();
     for line in lines.iter().skip(key.line + 1) {
-        let trimmed = line.trim();
+        let code = crate::util::strip_comment(line);
+        let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1466,10 +1497,10 @@ fn yaml_field_list(text: &str, key: &yaml_scan::KeyLine) -> Vec<String> {
         if indent <= key.indent {
             break;
         }
-        if let Some(item) = line.trim_start().strip_prefix("- ") {
-            let item = item.trim().trim_matches(['\'', '"']);
+        if let Some(item) = code.trim_start().strip_prefix("- ") {
+            let item = unquote_yaml_scalar(item.trim());
             if !item.is_empty() {
-                items.push(item.to_string());
+                items.push(item);
             }
         }
     }
@@ -1488,7 +1519,7 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
     let name = keys
         .iter()
         .find(|k| k.indent == top && k.key == "module")
-        .map(|k| k.value.trim().to_string())
+        .map(|k| yaml_field_text(&doc, k).trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| stem.to_string());
     let summary = keys
@@ -1553,10 +1584,11 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
                             clean_ansible_text(&yaml_field_text(&doc, field))
                     }
                     "required" => {
-                        param.required = field.value.eq_ignore_ascii_case("true")
-                            || field.value.eq_ignore_ascii_case("yes")
+                        let value = yaml_field_text(&doc, field);
+                        param.required = value.eq_ignore_ascii_case("true")
+                            || value.eq_ignore_ascii_case("yes")
                     }
-                    "type" => param.ty = field.value.clone(),
+                    "type" => param.ty = yaml_field_text(&doc, field).trim().to_string(),
                     "default" => {
                         let value = yaml_field_text(&doc, field);
                         if !value.is_empty() {
@@ -1716,6 +1748,43 @@ options:
         assert_eq!(config.ty, "dict");
         assert!(!config.required);
         assert!(config.default.is_none());
+    }
+
+    #[test]
+    fn python_module_unquotes_scalar_fields_and_strips_list_comments() {
+        let source = r#"
+DOCUMENTATION = r'''
+module: "widget"
+short_description: "Manage widgets"
+description: 'Creates widgets.'
+options:
+  state:
+    description: "Desired state." # trailing comment
+    required: "true"
+    type: "str"
+    default: "present"
+    choices:
+      - "present" # first
+      - 'absent'
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        assert_eq!(doc.name, "widget");
+        assert_eq!(doc.fqcn, "acme.tools.widget");
+        assert_eq!(doc.summary, "Manage widgets");
+        assert_eq!(doc.description, "Creates widgets.");
+        let state = doc.param("state").unwrap();
+        assert_eq!(state.description, "Desired state.");
+        assert!(state.required);
+        assert_eq!(state.ty, "str");
+        assert_eq!(state.default.as_deref(), Some("present"));
+        assert_eq!(state.choices, vec!["present", "absent"]);
     }
 
     #[test]
