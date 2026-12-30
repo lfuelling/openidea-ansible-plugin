@@ -246,7 +246,7 @@ impl Structure {
             .to_string();
         if root_is_role {
             let mut role = Role {
-                name: root_name,
+                name: root_name.clone(),
                 path: root.clone(),
                 ..Role::default()
             };
@@ -301,6 +301,49 @@ impl Structure {
             }
         }
         dedup_preserve(&mut s.templates);
+        for path in s.templates.clone() {
+            let rel = display_path(&root, &path);
+            let role_info = if root_is_role && rel.starts_with("templates/") {
+                Some((root.clone(), root_name.clone()))
+            } else {
+                let parts: Vec<&str> = rel.split('/').collect();
+                parts
+                    .iter()
+                    .position(|part| *part == "roles")
+                    .and_then(|pos| {
+                        if !parts
+                            .get(pos + 2)
+                            .is_some_and(|category| *category == "templates")
+                        {
+                            return None;
+                        }
+                        let name = parts.get(pos + 1)?;
+                        Some((
+                            format!("{}/{}", root_trim, parts[..pos + 2].join("/")),
+                            (*name).to_string(),
+                        ))
+                    })
+            };
+            let Some((role_path, name)) = role_info else {
+                continue;
+            };
+            let idx = s
+                .roles
+                .iter()
+                .position(|role| role.path == role_path)
+                .unwrap_or_else(|| {
+                    s.roles.push(Role {
+                        name,
+                        path: role_path,
+                        ..Role::default()
+                    });
+                    s.roles.len() - 1
+                });
+            s.roles[idx].templates.push(path);
+        }
+        for role in &mut s.roles {
+            dedup_preserve(&mut role.templates);
+        }
         for pattern in [
             "**/requirements.yml",
             "**/requirements.yaml",
@@ -436,6 +479,22 @@ mod tests {
             .unwrap();
         assert_eq!(named_vars.tasks, vec!["/p/roles/vars/tasks/main.yml"]);
         assert!(named_vars.vars.is_empty());
+    }
+
+    #[test]
+    fn role_templates_include_jinja_files() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/tasks/main.yml", "- debug:\n");
+        mock.add_file("/p/templates/base.j2", "hi\n");
+        mock.add_file("/p/roles/web/tasks/main.yml", "- debug:\n");
+        mock.add_file("/p/roles/web/templates/app.j2", "hi\n");
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure::detect(&project).unwrap();
+        let root_role = structure.roles.iter().find(|r| r.path == "/p").unwrap();
+        assert!(root_role.templates.contains(&"/p/templates/base.j2".to_string()));
+        let web = structure.roles.iter().find(|r| r.name == "web").unwrap();
+        assert!(web.templates.contains(&"/p/roles/web/templates/app.j2".to_string()));
     }
 
     #[test]
