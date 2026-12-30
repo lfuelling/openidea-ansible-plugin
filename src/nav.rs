@@ -1013,6 +1013,18 @@ mod tests {
     }
 
     #[test]
+    fn role_refs_skip_nested_lists_and_keep_value_offsets() {
+        let text = "roles:\n  - role: web\n    vars:\n      packages:\n        - nginx\n  - name: r\n";
+        let refs = role_refs(text);
+        assert_eq!(
+            refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["web", "r"]
+        );
+        assert_eq!(&text[refs[0].start..refs[0].end], "web");
+        assert_eq!(&text[refs[1].start..refs[1].end], "r");
+    }
+
+    #[test]
     fn file_references_cannot_escape_project_root() {
         let mock = openidea_plugin::mock::MockHost::install();
         mock.add_project("/p");
@@ -1288,6 +1300,7 @@ pub fn role_refs(text: &str) -> Vec<RoleRef> {
             continue;
         }
         let mut line_no = key.line + 1;
+        let mut item_indent: Option<usize> = None;
         while line_no < lines.len() {
             let raw = lines[line_no];
             let code = util::strip_comment(raw);
@@ -1296,34 +1309,57 @@ pub fn role_refs(text: &str) -> Vec<RoleRef> {
                 line_no += 1;
                 continue;
             }
-            let indent = code.len() - code.trim_start().len();
-            if indent < key.indent
-                || (indent == key.indent && !code.trim_start().starts_with("- "))
-            {
-                break;
-            }
-            if let Some(rest) = code.trim_start().strip_prefix("- ") {
-                let rest_trim = rest.trim();
-                let value = if let Some(value) = rest_trim.strip_prefix("role:") {
-                    Some(value.trim())
-                } else if let Some(value) = rest_trim.strip_prefix("name:") {
-                    Some(value.trim())
-                } else if !rest_trim.contains(':') {
-                    Some(rest_trim)
-                } else {
-                    None
-                };
-                if let Some(value) = value {
-                    let value = value.trim_matches(['\'', '"']);
-                    if !value.is_empty() && !value.contains("{{") {
-                        let col = raw.find(value).unwrap_or(0);
-                        let start = starts[line_no] + col;
-                        out.push(RoleRef {
-                            name: value.to_string(),
-                            start,
-                            end: start + value.len(),
-                        });
+            let leading = code.trim_start();
+            let indent = code.len() - leading.len();
+            let is_item = leading.starts_with("- ");
+            match item_indent {
+                None => {
+                    if indent < key.indent
+                        || (indent == key.indent && !is_item)
+                        || !is_item
+                    {
+                        break;
                     }
+                    item_indent = Some(indent);
+                }
+                Some(item_indent) => {
+                    if indent < item_indent
+                        || (indent == item_indent && !is_item)
+                    {
+                        break;
+                    }
+                    if indent != item_indent {
+                        line_no += 1;
+                        continue;
+                    }
+                }
+            }
+            let rest = leading.strip_prefix("- ").unwrap_or("");
+            let rest_trim = rest.trim();
+            let rest_lead = rest.len() - rest.trim_start().len();
+            let rest_offset = indent + 2 + rest_lead;
+            let (value_raw, value_offset) = if let Some(value) = rest_trim.strip_prefix("role:") {
+                let lead = value.len() - value.trim_start().len();
+                (value.trim(), rest_offset + "role:".len() + lead)
+            } else if let Some(value) = rest_trim.strip_prefix("name:") {
+                let lead = value.len() - value.trim_start().len();
+                (value.trim(), rest_offset + "name:".len() + lead)
+            } else if !rest_trim.contains(':') {
+                (rest_trim, rest_offset)
+            } else {
+                ("", 0)
+            };
+            if !value_raw.is_empty() {
+                let quoted = value_raw.starts_with('\'') || value_raw.starts_with('"');
+                let value = value_raw.trim_matches(['\'', '"']);
+                let offset = value_offset + usize::from(quoted);
+                if !value.is_empty() && !value.contains("{{") {
+                    let start = starts[line_no] + offset;
+                    out.push(RoleRef {
+                        name: value.to_string(),
+                        start,
+                        end: start + value.len(),
+                    });
                 }
             }
             line_no += 1;
