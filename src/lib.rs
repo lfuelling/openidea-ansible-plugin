@@ -860,6 +860,8 @@ pub struct AnsiblePlugin {
     /// Module FQCNs reported by `ansible-doc --list --json`, including installed
     /// collections outside the open project.
     installed_modules: Option<HashSet<String>>,
+    /// Project root the installed module list belongs to.
+    installed_modules_root: Option<String>,
     pending_vault: Option<PendingVault>,
     vault_passwords: HashMap<String, Vec<u8>>,
     doc_cache: HashMap<String, modules::ModuleDoc>,
@@ -871,6 +873,11 @@ impl AnsiblePlugin {
         for (_, mut password) in self.vault_passwords.drain() {
             password.fill(0);
         }
+    }
+
+    fn clear_installed_modules(&mut self) {
+        self.installed_modules = None;
+        self.installed_modules_root = None;
     }
 
     fn remove_vault_password(&mut self, path: &str) {
@@ -886,9 +893,15 @@ impl AnsiblePlugin {
     }
 
     fn load_installed_modules(&mut self, project: &Project) {
-        if self.installed_modules.is_some() {
+        let Ok(root) = project.root() else {
+            return;
+        };
+        if self.installed_modules.is_some()
+            && self.installed_modules_root.as_deref() == Some(root.as_str())
+        {
             return;
         }
+        self.clear_installed_modules();
         let Ok(output) = project.run_process(
             "ansible-doc",
             &["--list".to_string(), "--json".to_string()],
@@ -910,6 +923,7 @@ impl AnsiblePlugin {
             .collect();
         if !modules.is_empty() {
             self.installed_modules = Some(modules);
+            self.installed_modules_root = Some(root);
         }
     }
 
@@ -1040,7 +1054,7 @@ impl AnsiblePlugin {
             .as_ref()
             .is_some_and(|c| c.root != root);
         if root_changed {
-            self.installed_modules = None;
+            self.clear_installed_modules();
             self.doc_cache.clear();
         }
         if !refresh
@@ -1103,9 +1117,7 @@ impl AnsiblePlugin {
             handlers,
             inventory,
         });
-        if self.installed_modules.is_none() {
-            self.load_installed_modules(project);
-        }
+        self.load_installed_modules(project);
         Ok(())
     }
 
@@ -1424,7 +1436,7 @@ impl Plugin for AnsiblePlugin {
         self.clear_vault_passwords();
         self.pending_vault = None;
         self.cache = None;
-        self.installed_modules = None;
+        self.clear_installed_modules();
         self.doc_cache.clear();
         self.lint_paths.clear();
     }
@@ -1479,7 +1491,7 @@ impl Plugin for AnsiblePlugin {
                     .project()
                     .or_else(host::invoking_project)
                     .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
-                self.installed_modules = None;
+                self.clear_installed_modules();
                 self.doc_cache.clear();
                 self.load_installed_modules(&project);
                 self.ensure_cache(&project, true)?;
@@ -1583,7 +1595,7 @@ impl Plugin for AnsiblePlugin {
                 self.clear_vault_passwords();
                 self.pending_vault = None;
                 self.cache = None;
-                self.installed_modules = None;
+                self.clear_installed_modules();
                 self.doc_cache.clear();
                 self.lint_paths.clear();
                 let _ = host::output_clear("Ansible Vault");
@@ -3010,7 +3022,7 @@ impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
                 Ok(())
             }),
             "refresh" => {
-                self.installed_modules = None;
+                self.clear_installed_modules();
                 self.doc_cache.clear();
                 self.load_installed_modules(&project);
                 self.ensure_cache(&project, true)
@@ -4534,6 +4546,32 @@ mod tests {
         assert!(installed.contains("community.general.ufw"));
         assert!(!installed.contains("stale.module"));
         assert!(plugin.doc_cache.is_empty());
+    }
+
+    #[test]
+    fn installed_modules_ignore_a_cache_belonging_to_another_project() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:ansible-doc",
+        ]);
+        mock.add_project("/p");
+        mock.on_process("ansible-doc", |args, _| {
+            assert!(args.iter().any(|arg| *arg == "--list"));
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: r#"{"community.general.ufw":{}}"#.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        plugin.installed_modules = Some(HashSet::from(["stale.module".into()]));
+        plugin.installed_modules_root = Some("/other".into());
+        let project = host::project_of("/p/site.yml").unwrap();
+        plugin.ensure_cache(&project, false).unwrap();
+        let installed = plugin.installed_modules.as_ref().unwrap();
+        assert!(installed.contains("community.general.ufw"));
+        assert!(!installed.contains("stale.module"));
+        assert_eq!(plugin.installed_modules_root.as_deref(), Some("/p"));
     }
 
     #[test]
