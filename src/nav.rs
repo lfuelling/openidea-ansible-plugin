@@ -359,9 +359,19 @@ pub fn find_handler<'a>(
 }
 
 pub(crate) fn normalize_path(path: &str) -> String {
-    let absolute = path.starts_with('/');
+    let path = path.replace('\\', "/");
+    let (drive, body) = if path.len() >= 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+        && path.as_bytes()[2] == b'/'
+    {
+        (Some(&path[..2]), &path[2..])
+    } else {
+        (None, path.as_str())
+    };
+    let absolute = body.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+    for part in body.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -377,7 +387,9 @@ pub(crate) fn normalize_path(path: &str) -> String {
         }
     }
     let joined = parts.join("/");
-    if absolute {
+    if let Some(drive) = drive {
+        format!("{drive}/{joined}")
+    } else if absolute {
         format!("/{joined}")
     } else if joined.is_empty() {
         ".".into()
@@ -392,10 +404,16 @@ fn parent_dir(path: &str) -> &str {
 
 fn within_project_root(root: &str, candidate: &str) -> bool {
     let root = normalize_path(root);
+    let candidate = normalize_path(candidate);
     if root == "/" {
         return true;
     }
-    candidate == root || candidate.starts_with(&format!("{root}/"))
+    let prefix = if root.ends_with('/') {
+        root.clone()
+    } else {
+        format!("{root}/")
+    };
+    candidate == root.trim_end_matches('/') || candidate.starts_with(&prefix)
 }
 
 pub fn resolve_file_ref(
@@ -413,7 +431,13 @@ pub fn resolve_file_ref(
     {
         return None;
     }
-    if value.starts_with('/') {
+    let absolute_value = value.starts_with('/')
+        || value.starts_with('\\')
+        || (value.len() >= 3
+            && value.as_bytes()[0].is_ascii_alphabetic()
+            && value.as_bytes()[1] == b':'
+            && (value.as_bytes()[2] == b'/' || value.as_bytes()[2] == b'\\'));
+    if absolute_value {
         let candidate = normalize_path(value);
         return (within_project_root(&structure.root, &candidate)
             && project.exists(&candidate).unwrap_or(false))
@@ -1066,6 +1090,17 @@ mod tests {
             kind: FileRefKind::File,
         };
         assert!(resolve_file_ref(&project, &structure, "/p/site.yml", &relative).is_none());
+        let windows_relative = FileRef {
+            value: r"..\..\etc\passwd".into(),
+            start: 0,
+            end: 0,
+            kind: FileRefKind::File,
+        };
+        assert!(
+            resolve_file_ref(&project, &structure, "/p/site.yml", &windows_relative).is_none()
+        );
+        assert_eq!(normalize_path(r"C:\p\..\secret"), "C:/secret");
+        assert_eq!(normalize_path(r"..\..\secret"), "../../secret");
         let inside = FileRef {
             value: "ok.yml".into(),
             start: 0,
