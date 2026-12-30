@@ -740,7 +740,7 @@ impl ModuleDoc {
     /// Markdown documentation for hover and commands.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("### `{}`\n\n", self.fqcn));
+        out.push_str(&format!("### {}\n\n", inline_code(&self.fqcn)));
         if !self.summary.is_empty() {
             out.push_str(&format!("{}\n\n", self.summary));
         }
@@ -748,7 +748,7 @@ impl ModuleDoc {
             out.push_str(&format!("{}\n\n", self.description));
         }
         if let Some(source) = &self.source {
-            out.push_str(&format!("_Defined in `{source}`._\n\n"));
+            out.push_str(&format!("_Defined in {}._\n\n", inline_code(source)));
         }
         if self.params.is_empty() {
             out.push_str("_No parameters._\n");
@@ -764,13 +764,13 @@ impl ModuleDoc {
             };
             for p in &self.params {
                 out.push_str(&format!(
-                    "| `{}` | {} | {} | {} | {} |\n",
-                    cell(&p.name),
-                    cell(&p.ty),
+                    "| {} | {} | {} | {} | {} |\n",
+                    inline_code(&cell(&p.name)),
+                    cell(&escape_markdown_text(&p.ty)),
                     if p.required { "yes" } else { "" },
                     p.default
                         .as_deref()
-                        .map(|d| format!("`{}`", cell(d)))
+                        .map(|d| inline_code(&cell(d)))
                         .unwrap_or_default(),
                     cell(&p.description)
                 ));
@@ -782,24 +782,23 @@ impl ModuleDoc {
     pub fn render_param(&self, name: &str) -> Option<String> {
         self.param(name).map(|p| {
             let mut out = format!(
-                "### `{}.{}`\n\n{}\n\n{}",
-                self.fqcn,
-                p.name,
+                "### {}\n\n{}\n\n{}",
+                inline_code(&format!("{}.{}", self.fqcn, p.name)),
                 if p.required { "Required." } else { "Optional." },
                 p.description
             );
             if !p.ty.is_empty() {
-                out.push_str(&format!("\n\nType: `{}`", p.ty));
+                out.push_str(&format!("\n\nType: {}", inline_code(&p.ty)));
             }
             if let Some(default) = &p.default {
-                out.push_str(&format!("\n\nDefault: `{default}`"));
+                out.push_str(&format!("\n\nDefault: {}", inline_code(default)));
             }
             if !p.choices.is_empty() {
                 out.push_str(&format!(
                     "\n\nChoices: {}",
                     p.choices
                         .iter()
-                        .map(|c| format!("`{c}`"))
+                        .map(|c| inline_code(c))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -820,6 +819,48 @@ fn json_text(value: &serde_json::Value) -> String {
             .join("\n\n"),
         serde_json::Value::Null => String::new(),
         other => clean_ansible_text(&other.to_string()),
+    }
+}
+
+fn push_escaped_markdown(out: &mut String, ch: char) {
+    match ch {
+        '\\' => out.push_str("\\\\"),
+        '`' => out.push_str("\\`"),
+        '*' => out.push_str("\\*"),
+        '_' => out.push_str("\\_"),
+        '[' => out.push_str("\\["),
+        ']' => out.push_str("\\]"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '#' => out.push_str("\\#"),
+        '~' => out.push_str("\\~"),
+        _ => out.push(ch),
+    }
+}
+
+fn escape_markdown_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_escaped_markdown(&mut out, ch);
+    }
+    out
+}
+
+fn inline_code(text: &str) -> String {
+    let max_run = text
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(max_run + 1);
+    if text.starts_with('`')
+        || text.ends_with('`')
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+    {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
     }
 }
 
@@ -844,34 +885,37 @@ fn clean_ansible_text(text: &str) -> String {
         {
             let inner = &rest[marker.len_utf8() + 1..marker.len_utf8() + 1 + close];
             match marker {
-                'M' | 'C' => out.push_str(&format!("`{inner}`")),
-                'I' => out.push_str(&format!("*{inner}*")),
-                'B' => out.push_str(&format!("**{inner}**")),
-                'V' => out.push_str(inner),
-                'U' => out.push_str(&format!("<{inner}>")),
+                'M' | 'C' => out.push_str(&inline_code(inner)),
+                'I' => out.push_str(&format!("*{}*", escape_markdown_text(inner))),
+                'B' => out.push_str(&format!("**{}**", escape_markdown_text(inner))),
+                'V' | 'U' => out.push_str(&escape_markdown_text(inner)),
                 'L' => {
                     if let Some((label, url)) = inner.split_once(',') {
-                        out.push_str(&format!("[{}]({})", label.trim(), url.trim()));
+                        out.push_str(&format!(
+                            "[{}]({})",
+                            escape_markdown_text(label.trim()),
+                            url.trim()
+                        ));
                     } else {
-                        out.push_str(inner);
+                        out.push_str(&escape_markdown_text(inner));
                     }
                 }
                 'P' => {
                     let word = inner.split('#').next().unwrap_or(inner).trim();
-                    out.push_str(&format!("`{word}`"));
+                    out.push_str(&inline_code(word));
                 }
                 'R' => {
                     let word = inner.split(',').next().unwrap_or(inner).trim();
-                    out.push_str(&format!("`{word}`"));
+                    out.push_str(&inline_code(word));
                 }
-                _ => out.push_str(inner),
+                _ => out.push_str(&escape_markdown_text(inner)),
             }
             i += marker.len_utf8() + 1 + close + 1;
             prev = Some(')');
             continue;
         }
         let ch = rest.chars().next().unwrap();
-        out.push(ch);
+        push_escaped_markdown(&mut out, ch);
         i += ch.len_utf8();
         prev = Some(ch);
     }
@@ -990,6 +1034,8 @@ impl ModuleDoc {
                 paragraphs.join("\n\n")
             })
             .unwrap_or_default();
+        summary = escape_markdown_text(&summary);
+        let description = escape_markdown_text(&description);
         if summary.is_empty() {
             summary = description
                 .lines()
@@ -1035,10 +1081,11 @@ impl ModuleDoc {
                         .map(|(_, content)| content)
                         .unwrap_or(&second[..description_cut]),
                 );
-                let description = description
-                    .replace("Permalink to this option", "")
-                    .trim()
-                    .to_string();
+                let description = escape_markdown_text(
+                    description
+                        .replace("Permalink to this option", "")
+                        .trim(),
+                );
                 let choices = second
                     .find("ansible-option-choices")
                     .map(|start| {
@@ -1395,12 +1442,12 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
     let summary = keys
         .iter()
         .find(|k| k.indent == top && k.key == "short_description")
-        .map(|k| yaml_field_text(&doc, k))
+        .map(|k| clean_ansible_text(&yaml_field_text(&doc, k)))
         .unwrap_or_default();
     let description = keys
         .iter()
         .find(|k| k.indent == top && k.key == "description")
-        .map(|k| yaml_field_text(&doc, k))
+        .map(|k| clean_ansible_text(&yaml_field_text(&doc, k)))
         .unwrap_or_default();
     let fqcn = match fqcn_base {
         Some(base) => format!("{base}.{name}"),
@@ -1449,7 +1496,10 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
                     continue;
                 }
                 match field.key.as_str() {
-                    "description" => param.description = yaml_field_text(&doc, field),
+                    "description" => {
+                        param.description =
+                            clean_ansible_text(&yaml_field_text(&doc, field))
+                    }
                     "required" => {
                         param.required = field.value.eq_ignore_ascii_case("true")
                             || field.value.eq_ignore_ascii_case("yes")
@@ -1654,6 +1704,39 @@ options:
         let note = doc.param("note").unwrap();
         assert!(note.description.contains("First line."));
         assert!(note.description.contains("Second line."));
+    }
+
+    #[test]
+    fn untrusted_module_docs_are_escaped_before_markdown() {
+        let source = r#"
+DOCUMENTATION = r'''
+module: widget
+short_description: Manage <script>alert(1)</script> widgets
+description:
+  - "See [click](file:///etc/passwd) and <img src=x>."
+options:
+  name:
+    description: "Bad [link](file:///tmp/x) <b>bold</b>"
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        assert!(doc.summary.contains("&lt;script&gt;"));
+        assert!(!doc.summary.contains("<script>"));
+        assert!(doc.description.contains("\\[click\\](file:///etc/passwd)"));
+        assert!(doc.description.contains("&lt;img"));
+        let param = doc.param("name").unwrap();
+        assert!(param.description.contains("\\[link\\]"));
+        assert!(param.description.contains("&lt;b&gt;"));
+        let rendered = doc.render();
+        assert!(!rendered.contains("<script>"));
+        assert!(!rendered.contains("<img"));
+        assert!(!rendered.contains("<b>"));
     }
 
     #[test]
