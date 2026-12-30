@@ -110,7 +110,7 @@ pub static FILTERS: &[Doc] = &[
     },
     Doc {
         name: "batch",
-        summary: "A filter that batches items. It works pretty much like `slice` just the other way round. It returns a list of lists with the given number of items. If you provide a second parameter this is used to fill up missing items. See this example:",
+        summary: "A filter that batches items. It works pretty much like `slice` just the other way round. It returns a list of lists with the given number of items. If you provide a second parameter this is used to fill up missing items.",
         details: "",
         source: "Jinja built-in filter",
     },
@@ -164,13 +164,13 @@ pub static FILTERS: &[Doc] = &[
     },
     Doc {
         name: "d",
-        summary: "If the value is undefined it will return the passed default value, otherwise the value of the variable:",
+        summary: "If the value is undefined it will return the passed default value, otherwise the value of the variable.",
         details: "",
         source: "Jinja built-in / Ansible built-in filter",
     },
     Doc {
         name: "default",
-        summary: "If the value is undefined it will return the passed default value, otherwise the value of the variable:",
+        summary: "If the value is undefined it will return the passed default value, otherwise the value of the variable.",
         details: "",
         source: "Jinja built-in / Ansible built-in filter",
     },
@@ -284,7 +284,7 @@ pub static FILTERS: &[Doc] = &[
     },
     Doc {
         name: "groupby",
-        summary: "Group a sequence of objects by an attribute using Python's",
+        summary: "Group a sequence of objects by an attribute using Python's `itertools.groupby`.",
         details: "",
         source: "Jinja built-in / Ansible built-in filter",
     },
