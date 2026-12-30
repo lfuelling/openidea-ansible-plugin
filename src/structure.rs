@@ -88,11 +88,7 @@ fn collection_identity(project: &Project, root: &str) -> Option<(String, String)
             }
         }
     }
-    // Fall back to the last two directory names.
-    match parts.as_slice() {
-        [.., namespace, name] => Some(((*namespace).to_string(), (*name).to_string())),
-        _ => None,
-    }
+    None
 }
 
 fn add_collection(structure: &mut Structure, project: &Project, root: &str) -> Option<String> {
@@ -365,6 +361,14 @@ impl Structure {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn collection_identity_does_not_guess_from_arbitrary_paths() {
+        let mock = MockHost::install();
+        mock.add_project("/Users/me/proj");
+        let project = openidea_plugin::host::project_of("/Users/me/proj/site.yml").unwrap();
+        assert_eq!(collection_identity(&project, "/Users/me/proj"), None);
+    }
 
     #[test]
     fn galaxy_metadata_ignores_comments_and_block_scalars() {
