@@ -142,11 +142,11 @@ pub fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Strips a `#` or `;` INI comment.
+/// Strips a leading `#` or `;` INI comment.
 pub fn strip_ini_comment(line: &str) -> &str {
     let code = strip_comment(line);
     if let Some(i) = code.find(';')
-        && (i == 0 || code[..i].chars().next_back().is_some_and(char::is_whitespace))
+        && code[..i].trim().is_empty()
     {
         return &code[..i];
     }
@@ -223,6 +223,17 @@ mod tests {
         assert_eq!(
             strip_comment("msg: \"a \\\" # b\" # tail").trim_end(),
             "msg: \"a \\\" # b\""
+        );
+    }
+
+    #[test]
+    fn ini_comments_must_start_the_line() {
+        assert_eq!(strip_ini_comment("; disabled"), "");
+        assert_eq!(strip_ini_comment("  ; disabled").trim(), "");
+        assert_eq!(strip_ini_comment("host ; trailing"), "host ; trailing");
+        assert_eq!(
+            strip_ini_comment("host # trailing"),
+            "host "
         );
     }
 
