@@ -1722,7 +1722,7 @@ impl AnsiblePlugin {
                             actions: vec![ContentAction {
                                 id: "save".into(),
                                 label: "Save encrypted".into(),
-                                icon: Some("green-checkmark".into()),
+                                icon: Some("check".into()),
                                 primary: true,
                                 save: true,
                             }],
