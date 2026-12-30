@@ -142,6 +142,17 @@ pub fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// Strips a `#` or `;` INI comment.
+pub fn strip_ini_comment(line: &str) -> &str {
+    let code = strip_comment(line);
+    if let Some(i) = code.find(';')
+        && (i == 0 || code[..i].chars().next_back().is_some_and(char::is_whitespace))
+    {
+        return &code[..i];
+    }
+    code
+}
+
 /// Relative path for display; falls back to the absolute path.
 pub fn display_path(root: &str, path: &str) -> String {
     let root = root.trim_end_matches('/');

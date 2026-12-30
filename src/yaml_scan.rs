@@ -631,7 +631,7 @@ pub fn inventory_definitions(text: &str) -> Vec<VarDef> {
     for raw in text.split('\n') {
         let line_offset = offset;
         offset += raw.len() + 1;
-        let line = strip_comment(raw).trim();
+        let line = crate::util::strip_ini_comment(raw).trim();
         if line.is_empty() {
             continue;
         }

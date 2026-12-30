@@ -635,7 +635,7 @@ fn parse_ini_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     let mut out = Vec::new();
     let mut section = String::new();
     for (line_no, raw) in text.split('\n').enumerate() {
-        let code = util::strip_comment(raw);
+        let code = util::strip_ini_comment(raw);
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
@@ -853,6 +853,19 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn ini_inventory_ignores_semicolon_comments() {
+        let symbols = parse_inventory("[web]\n; disabled host\nweb1\n", "/p/inventory.ini");
+        assert_eq!(
+            symbols
+                .iter()
+                .filter(|symbol| symbol.kind == InventoryKind::Host)
+                .map(|symbol| symbol.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["web1"]
+        );
     }
 
     #[test]
