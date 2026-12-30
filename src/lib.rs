@@ -2840,7 +2840,12 @@ impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
                 let _ = host::output_reveal("Ansible Structure");
                 Ok(())
             }),
-            "refresh" => self.ensure_cache(&project, true),
+            "refresh" => {
+                self.installed_modules = None;
+                self.doc_cache.clear();
+                self.load_installed_modules(&project);
+                self.ensure_cache(&project, true)
+            }
             "inventory" => Self::inventory_graph(&project).map(|graph| {
                 let _ = host::output_clear("Ansible Inventory");
                 let _ = host::output_append("Ansible Inventory", &graph);
