@@ -320,7 +320,17 @@ impl Structure {
     pub fn tree(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("Ansible project: {}\n", self.root));
-        if self.roles.is_empty() && self.playbooks.is_empty() && self.inventories.is_empty() {
+        let has_structure = !self.roles.is_empty()
+            || !self.playbooks.is_empty()
+            || !self.inventories.is_empty()
+            || !self.group_vars.is_empty()
+            || !self.host_vars.is_empty()
+            || !self.collections.is_empty()
+            || !self.templates.is_empty()
+            || !self.requirements.is_empty()
+            || !self.molecule.is_empty()
+            || !self.module_sources.is_empty();
+        if !has_structure {
             out.push_str("  (no Ansible structure detected)\n");
             return out;
         }
@@ -408,6 +418,18 @@ mod tests {
             .unwrap();
         assert_eq!(named_vars.tasks, vec!["/p/roles/vars/tasks/main.yml"]);
         assert!(named_vars.vars.is_empty());
+    }
+
+    #[test]
+    fn tree_lists_group_vars_only_projects() {
+        let structure = Structure {
+            root: "/p".into(),
+            group_vars: vec!["/p/group_vars/all.yml".into()],
+            ..Structure::default()
+        };
+        let tree = structure.tree();
+        assert!(tree.contains("group_vars (1)"));
+        assert!(!tree.contains("no Ansible structure detected"));
     }
 
     #[test]
