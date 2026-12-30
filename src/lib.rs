@@ -1385,6 +1385,10 @@ impl Plugin for AnsiblePlugin {
     fn deactivate(&mut self) {
         self.clear_vault_passwords();
         self.pending_vault = None;
+        self.cache = None;
+        self.installed_modules = None;
+        self.doc_cache.clear();
+        self.lint_paths.clear();
     }
 
     fn run_command(
@@ -1540,6 +1544,9 @@ impl Plugin for AnsiblePlugin {
             if matches!(event, Event::ProjectClosed(_)) {
                 self.clear_vault_passwords();
                 self.pending_vault = None;
+                self.cache = None;
+                self.doc_cache.clear();
+                self.lint_paths.clear();
                 let _ = host::output_clear("Ansible Vault");
                 continue;
             }
@@ -4256,6 +4263,29 @@ mod tests {
         );
         assert!(lint_diagnostic_path("/p", "../../outside.yml").is_none());
         assert!(lint_diagnostic_path("/p", "/outside.yml").is_none());
+    }
+
+    #[test]
+    fn project_closed_clears_project_cache_and_lint_state() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/site.yml", "- debug:\n");
+        let mut plugin = AnsiblePlugin::default();
+        let project = host::project_of("/p/site.yml").unwrap();
+        plugin.ensure_cache(&project, false).unwrap();
+        plugin.lint_paths.insert("/p/site.yml".into());
+        plugin
+            .doc_cache
+            .insert("copy".into(), modules::ModuleDoc::default());
+        let ctx = mock.invocation();
+        plugin.handle_events(&[Event::ProjectClosed("/p".into())], &ctx);
+        assert!(plugin.cache.is_none());
+        assert!(plugin.lint_paths.is_empty());
+        assert!(plugin.doc_cache.is_empty());
+        plugin.ensure_cache(&project, false).unwrap();
+        plugin.deactivate();
+        assert!(plugin.cache.is_none());
     }
 
     #[test]
