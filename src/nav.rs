@@ -747,70 +747,151 @@ fn parse_ini_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     out
 }
 
-fn json_key_positions(text: &str) -> Vec<(String, usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        let mut escaped = false;
-        while i < bytes.len() {
-            if escaped {
-                escaped = false;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\\' {
-                escaped = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                i += 1;
-                break;
-            }
-            i += 1;
-        }
-        if i <= start + 1 {
-            continue;
-        }
-        let raw = &text[start..i];
-        let key = serde_json::from_str::<String>(raw).unwrap_or_default();
-        let mut j = i;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j] == b':' {
-            out.push((key, start + 1, i - 1));
+struct JsonPositionScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    i: usize,
+    positions: std::collections::HashMap<Vec<String>, (usize, usize)>,
+}
+
+impl<'a> JsonPositionScanner<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.bytes.len() && self.bytes[self.i].is_ascii_whitespace() {
+            self.i += 1;
         }
     }
-    out
+
+    fn scan_string(&mut self) -> Option<(String, usize, usize)> {
+        if self.bytes.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        let start = self.i;
+        self.i += 1;
+        let inner_start = self.i;
+        let mut escaped = false;
+        while self.i < self.bytes.len() {
+            let b = self.bytes[self.i];
+            if escaped {
+                escaped = false;
+                self.i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                self.i += 1;
+                continue;
+            }
+            if b == b'"' {
+                let inner_end = self.i;
+                self.i += 1;
+                let raw = &self.text[start..self.i];
+                let value = serde_json::from_str::<String>(raw).unwrap_or_default();
+                return Some((value, inner_start, inner_end));
+            }
+            self.i += 1;
+        }
+        None
+    }
+
+    fn scan_value(&mut self, path: &mut Vec<String>) {
+        self.skip_ws();
+        let Some(&b) = self.bytes.get(self.i) else {
+            return;
+        };
+        match b {
+            b'{' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.bytes.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return;
+                }
+                loop {
+                    self.skip_ws();
+                    let Some((key, start, end)) = self.scan_string() else {
+                        return;
+                    };
+                    self.skip_ws();
+                    if self.bytes.get(self.i) == Some(&b':') {
+                        self.i += 1;
+                    } else {
+                        return;
+                    }
+                    path.push(key);
+                    self.positions.insert(path.clone(), (start, end));
+                    self.scan_value(path);
+                    path.pop();
+                    self.skip_ws();
+                    match self.bytes.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.bytes.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return;
+                }
+                let mut index = 0usize;
+                loop {
+                    path.push(format!("#{index}"));
+                    self.scan_value(path);
+                    path.pop();
+                    index += 1;
+                    self.skip_ws();
+                    match self.bytes.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            b'"' => {
+                self.scan_string();
+            }
+            _ => {
+                while self.i < self.bytes.len()
+                    && !matches!(self.bytes[self.i], b',' | b'}' | b']')
+                    && !self.bytes[self.i].is_ascii_whitespace()
+                {
+                    self.i += 1;
+                }
+            }
+        }
+    }
+}
+
+struct JsonInventoryContext<'a> {
+    positions: &'a std::collections::HashMap<Vec<String>, (usize, usize)>,
+    text: &'a str,
+    starts: &'a [usize],
+    path: &'a str,
 }
 
 fn push_json_inventory_symbol(
     out: &mut Vec<InventorySymbol>,
-    positions: &mut std::collections::HashMap<String, std::collections::VecDeque<(usize, usize)>>,
-    text: &str,
-    starts: &[usize],
-    path: &str,
+    ctx: &JsonInventoryContext<'_>,
     kind: InventoryKind,
     name: &str,
+    position_path: &[String],
 ) {
-    let (start, end) = positions
-        .get_mut(name)
-        .and_then(|queue| queue.pop_front())
-        .unwrap_or((0, 0));
-    let pos = util::position(text, starts, start);
-    let end_pos = util::position(text, starts, end);
+    let (start, end) = ctx.positions.get(position_path).copied().unwrap_or((0, 0));
+    let pos = util::position(ctx.text, ctx.starts, start);
+    let end_pos = util::position(ctx.text, ctx.starts, end);
     out.push(InventorySymbol {
         kind,
         name: name.to_string(),
-        path: path.to_string(),
+        path: ctx.path.to_string(),
         line: pos.line as usize,
         column: pos.character,
         end_column: end_pos.character,
@@ -821,48 +902,42 @@ fn collect_json_inventory_group(
     name: &str,
     value: &serde_json::Value,
     out: &mut Vec<InventorySymbol>,
-    positions: &mut std::collections::HashMap<String, std::collections::VecDeque<(usize, usize)>>,
-    text: &str,
-    starts: &[usize],
-    path: &str,
+    ctx: &JsonInventoryContext<'_>,
+    position_path: &mut Vec<String>,
 ) {
     push_json_inventory_symbol(
         out,
-        positions,
-        text,
-        starts,
-        path,
+        ctx,
         InventoryKind::Group,
         name,
+        position_path,
     );
     let Some(group) = value.as_object() else {
         return;
     };
     if let Some(hosts) = group.get("hosts").and_then(|v| v.as_object()) {
+        position_path.push("hosts".to_string());
         for host in hosts.keys() {
+            position_path.push(host.clone());
             push_json_inventory_symbol(
                 out,
-                positions,
-                text,
-                starts,
-                path,
+                ctx,
                 InventoryKind::Host,
                 host,
+                position_path,
             );
+            position_path.pop();
         }
+        position_path.pop();
     }
     if let Some(children) = group.get("children").and_then(|v| v.as_object()) {
+        position_path.push("children".to_string());
         for (child, value) in children {
-            collect_json_inventory_group(
-                child,
-                value,
-                out,
-                positions,
-                text,
-                starts,
-                path,
-            );
+            position_path.push(child.clone());
+            collect_json_inventory_group(child, value, out, ctx, position_path);
+            position_path.pop();
         }
+        position_path.pop();
     }
 }
 
@@ -871,22 +946,27 @@ fn parse_json_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
         return Vec::new();
     };
     let starts = util::line_starts(text);
-    let mut positions: std::collections::HashMap<String, std::collections::VecDeque<(usize, usize)>> =
-        std::collections::HashMap::new();
-    for (key, start, end) in json_key_positions(text) {
-        positions.entry(key).or_default().push_back((start, end));
-    }
+    let mut scanner = JsonPositionScanner {
+        text,
+        bytes: text.as_bytes(),
+        i: 0,
+        positions: std::collections::HashMap::new(),
+    };
+    let mut scan_path = Vec::new();
+    scanner.scan_value(&mut scan_path);
+    let positions = scanner.positions;
+    let ctx = JsonInventoryContext {
+        positions: &positions,
+        text,
+        starts: &starts,
+        path,
+    };
     let mut out = Vec::new();
+    let mut position_path = Vec::new();
     for (name, value) in &root {
-        collect_json_inventory_group(
-            name,
-            value,
-            &mut out,
-            &mut positions,
-            text,
-            &starts,
-            path,
-        );
+        position_path.push(name.clone());
+        collect_json_inventory_group(name, value, &mut out, &ctx, &mut position_path);
+        position_path.pop();
     }
     out
 }
@@ -922,9 +1002,7 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
         let in_vars = stack.iter().any(|(_, role)| *role == Role::Vars);
         let role = if in_vars {
             Role::Other
-        } else if indent == top_indent {
-            Role::Group
-        } else if parent == Some(Role::Children) {
+        } else if indent == top_indent || parent == Some(Role::Children) {
             Role::Group
         } else if parent == Some(Role::Hosts) {
             Role::Host
@@ -1207,6 +1285,31 @@ mod tests {
         assert!(names.contains(&(InventoryKind::Host, "web1")));
         assert!(names.contains(&(InventoryKind::Host, "web2")));
         assert!(!names.iter().any(|(_, name)| name.contains("{\"all")));
+    }
+
+    #[test]
+    fn json_inventory_positions_follow_paths_not_key_names() {
+        let text = "{\n  \"all\": {\n    \"hosts\": {\n      \"hosts\": null\n    }\n  }\n}\n";
+        let symbols = parse_inventory(text, "/p/inventory.json");
+        let host = symbols
+            .iter()
+            .find(|s| s.kind == InventoryKind::Host && s.name == "hosts")
+            .unwrap();
+        assert_eq!(host.line, 3);
+
+        let text = "{\n  \"all\": {\n    \"children\": {\n      \"z\": {\"hosts\": {\"web1\": null}},\n      \"a\": {\"hosts\": {\"web1\": null}}\n    }\n  }\n}\n";
+        let symbols = parse_inventory(text, "/p/inventory.json");
+        let group_a = symbols
+            .iter()
+            .find(|s| s.kind == InventoryKind::Group && s.name == "a")
+            .unwrap();
+        let hosts: Vec<_> = symbols
+            .iter()
+            .filter(|s| s.kind == InventoryKind::Host && s.name == "web1")
+            .collect();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].line, group_a.line);
+        assert_ne!(hosts[0].line, hosts[1].line);
     }
 
     #[test]
