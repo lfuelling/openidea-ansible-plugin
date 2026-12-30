@@ -1496,8 +1496,26 @@ impl Plugin for AnsiblePlugin {
             }
             "ansible.open-path" => {
                 let path = arg.ok_or_else(|| Error::Invalid("missing path".into()))?;
-                host::open_location(path, 0, 0)?;
-                Ok(Some(path.to_string()))
+                let project = ctx
+                    .project()
+                    .or_else(host::invoking_project)
+                    .or_else(|| host::project_of(path))
+                    .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
+                let root = project.root()?;
+                let candidate = if path.starts_with('/') {
+                    nav::normalize_path(path)
+                } else {
+                    nav::normalize_path(&format!("{}/{}", root.trim_end_matches('/'), path))
+                };
+                let root_norm = nav::normalize_path(&root);
+                if root_norm != "/"
+                    && candidate != root_norm
+                    && !candidate.starts_with(&format!("{root_norm}/"))
+                {
+                    return Err(Error::Invalid("path outside the project".into()));
+                }
+                host::open_location(&candidate, 0, 0)?;
+                Ok(Some(candidate))
             }
             _ => Err(Error::NotFound(id.to_string())),
         }
@@ -3284,6 +3302,19 @@ mod tests {
         assert!(range.markdown.contains("range(stop)"));
         let length = HoverProvider::hover(&mut plugin, &doc, position_of(text, "length")).unwrap();
         assert!(length.markdown.contains("number of items"));
+    }
+
+    #[test]
+    fn open_path_rejects_paths_outside_the_project() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/ok.yml", "x: 1\n");
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        assert!(plugin.run_command("ansible.open-path", &ctx, Some("/etc/passwd")).is_err());
+        assert!(plugin.run_command("ansible.open-path", &ctx, Some("../outside")).is_err());
+        assert!(plugin.run_command("ansible.open-path", &ctx, Some("/p/ok.yml")).is_ok());
     }
 
     #[test]

@@ -358,7 +358,7 @@ pub fn find_handler<'a>(
     best.map(|(handler, _)| handler)
 }
 
-pub fn normalize_path(path: &str) -> String {
+pub(crate) fn normalize_path(path: &str) -> String {
     let absolute = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
