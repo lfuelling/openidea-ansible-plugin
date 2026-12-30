@@ -153,6 +153,13 @@ impl Structure {
             root: root.clone(),
             ..Structure::default()
         };
+        let root_trim = root.trim_end_matches('/');
+        let root_is_role = project
+            .exists(&format!("{root_trim}/tasks/main.yml"))
+            .unwrap_or(false)
+            || project
+                .exists(&format!("{root_trim}/tasks/main.yaml"))
+                .unwrap_or(false);
         let mut yaml = project.find_files("**/*.yml", 5000)?;
         yaml.extend(project.find_files("**/*.yaml", 5000)?);
         yaml.extend(project.find_files("**/*.json", 2000)?);
@@ -164,49 +171,50 @@ impl Structure {
                 push_unique(&mut s.group_vars, path.clone());
             } else if rel.contains("host_vars/") {
                 push_unique(&mut s.host_vars, path.clone());
-            } else if rel.contains("/roles/") || rel.starts_with("roles/") {
-                if rel.contains("/defaults/")
-                    || rel.contains("/vars/")
-                    || rel.contains("/tasks/")
-                    || rel.contains("/handlers/")
-                    || rel.contains("/templates/")
-                {
-                    let parts: Vec<&str> = rel.split('/').collect();
-                    if let Some(pos) = parts.iter().position(|p| *p == "roles")
-                        && let Some(name) = parts.get(pos + 1)
-                    {
-                        let role_rel = parts[..pos + 2].join("/");
-                        let role_path = format!("{}/{}", root.trim_end_matches('/'), role_rel);
-                        let idx = s
-                            .roles
-                            .iter()
-                            .position(|r| r.path == role_path)
-                            .unwrap_or_else(|| {
-                                s.roles.push(Role {
-                                    name: (*name).to_string(),
-                                    path: role_path.clone(),
-                                    ..Role::default()
-                                });
-                                s.roles.len() - 1
+            } else if let Some(pos) = rel.split('/').position(|part| part == "roles")
+                && let Some(category) = rel.split('/').nth(pos + 2)
+                && matches!(
+                    category,
+                    "defaults" | "vars" | "tasks" | "handlers" | "templates"
+                )
+            {
+                let parts: Vec<&str> = rel.split('/').collect();
+                if let Some(name) = parts.get(pos + 1) {
+                    let role_rel = parts[..pos + 2].join("/");
+                    let role_path = format!("{}/{}", root_trim, role_rel);
+                    let idx = s
+                        .roles
+                        .iter()
+                        .position(|r| r.path == role_path)
+                        .unwrap_or_else(|| {
+                            s.roles.push(Role {
+                                name: (*name).to_string(),
+                                path: role_path.clone(),
+                                ..Role::default()
                             });
-                        let role = &mut s.roles[idx];
-                        if rel.contains("/defaults/") {
-                            push_unique(&mut role.defaults, path.clone());
-                        } else if rel.contains("/vars/") {
-                            push_unique(&mut role.vars, path.clone());
-                        } else if rel.contains("/tasks/") {
-                            push_unique(&mut role.tasks, path.clone());
-                        } else if rel.contains("/handlers/") {
-                            push_unique(&mut role.handlers, path.clone());
-                        } else {
-                            push_unique(&mut role.templates, path.clone());
-                        }
+                            s.roles.len() - 1
+                        });
+                    let role = &mut s.roles[idx];
+                    match category {
+                        "defaults" => push_unique(&mut role.defaults, path.clone()),
+                        "vars" => push_unique(&mut role.vars, path.clone()),
+                        "tasks" => push_unique(&mut role.tasks, path.clone()),
+                        "handlers" => push_unique(&mut role.handlers, path.clone()),
+                        _ => push_unique(&mut role.templates, path.clone()),
                     }
                 }
             } else if rel.contains("molecule/") {
                 push_unique(&mut s.molecule, path.clone());
             }
-            if is_playbook_candidate(&rel) && (rel.ends_with(".yml") || rel.ends_with(".yaml")) {
+            let root_role_file = root_is_role
+                && matches!(
+                    rel.split('/').next(),
+                    Some("defaults" | "vars" | "tasks" | "handlers" | "templates")
+                );
+            if !root_role_file
+                && is_playbook_candidate(&rel)
+                && (rel.ends_with(".yml") || rel.ends_with(".yaml"))
+            {
                 push_unique(&mut s.playbooks, path.clone());
             }
         }
@@ -219,31 +227,26 @@ impl Structure {
             .next()
             .unwrap_or("role")
             .to_string();
-        if project
-            .exists(&format!("{}/tasks/main.yml", root.trim_end_matches('/')))
-            .unwrap_or(false)
-            || project
-                .exists(&format!("{}/tasks/main.yaml", root.trim_end_matches('/')))
-                .unwrap_or(false)
-        {
+        if root_is_role {
             let mut role = Role {
                 name: root_name,
                 path: root.clone(),
                 ..Role::default()
             };
-            for (dir, target) in [
-                ("defaults", &mut role.defaults),
-                ("vars", &mut role.vars),
-                ("tasks", &mut role.tasks),
-                ("handlers", &mut role.handlers),
-                ("templates", &mut role.templates),
-            ] {
-                for file in ["main.yml", "main.yaml"] {
-                    let path = format!("{}/{}/{}", root.trim_end_matches('/'), dir, file);
-                    if project.exists(&path).unwrap_or(false) {
-                        push_unique(target, path);
-                    }
-                }
+            for path in &s.yaml_files {
+                let rel = display_path(&root, path);
+                let Some((dir, _)) = rel.split_once('/') else {
+                    continue;
+                };
+                let target = match dir {
+                    "defaults" => &mut role.defaults,
+                    "vars" => &mut role.vars,
+                    "tasks" => &mut role.tasks,
+                    "handlers" => &mut role.handlers,
+                    "templates" => &mut role.templates,
+                    _ => continue,
+                };
+                push_unique(target, path.clone());
             }
             if !role.tasks.is_empty() {
                 s.roles.push(role);
@@ -376,6 +379,29 @@ impl Structure {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn role_classification_uses_path_segments_and_root_roles_collect_files() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/tasks/main.yml", "- debug:\n");
+        mock.add_file("/p/tasks/other.yml", "- debug:\n");
+        mock.add_file("/p/vars/main.yml", "a: 1\n");
+        mock.add_file("/p/roles/vars/tasks/main.yml", "- debug:\n");
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure::detect(&project).unwrap();
+        let root_role = structure.roles.iter().find(|r| r.path == "/p").unwrap();
+        assert!(root_role.tasks.contains(&"/p/tasks/main.yml".to_string()));
+        assert!(root_role.tasks.contains(&"/p/tasks/other.yml".to_string()));
+        assert!(!structure.playbooks.contains(&"/p/tasks/other.yml".to_string()));
+        let named_vars = structure
+            .roles
+            .iter()
+            .find(|r| r.name == "vars")
+            .unwrap();
+        assert_eq!(named_vars.tasks, vec!["/p/roles/vars/tasks/main.yml"]);
+        assert!(named_vars.vars.is_empty());
+    }
 
     #[test]
     fn metadata_files_are_not_playbook_candidates() {
