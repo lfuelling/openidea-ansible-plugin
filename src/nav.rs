@@ -854,7 +854,10 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
             stack.pop();
         }
         let parent = stack.last().map(|(_, name)| *name);
-        let kind = if indent == top_indent {
+        let in_vars = stack.iter().any(|(_, name)| *name == "vars");
+        let kind = if in_vars {
+            None
+        } else if indent == top_indent {
             Some(InventoryKind::Group)
         } else if parent == Some("children") {
             Some(InventoryKind::Group)
@@ -999,6 +1002,16 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn yaml_inventory_ignores_hosts_and_children_inside_vars() {
+        let text = "all:\n  vars:\n    hosts:\n      web1: 1\n    children:\n      nested: {}\n";
+        let symbols = parse_inventory(text, "/p/inventory.yml");
+        assert_eq!(
+            symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["all"]
+        );
     }
 
     #[test]
