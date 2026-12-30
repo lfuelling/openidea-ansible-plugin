@@ -129,7 +129,21 @@ fn is_playbook_candidate(rel: &str) -> bool {
         }
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    !(name == "vars.yml" || name == "vars.yaml" || name.starts_with("vars."))
+    !(name == "vars.yml"
+        || name == "vars.yaml"
+        || name.starts_with("vars.")
+        || matches!(
+            name,
+            "requirements.yml"
+                | "requirements.yaml"
+                | "galaxy.yml"
+                | "galaxy.yaml"
+                | "hosts.yml"
+                | "hosts.yaml"
+                | "inventory.yml"
+                | "inventory.yaml"
+        )
+        || name.starts_with("inventory."))
 }
 
 impl Structure {
@@ -362,6 +376,15 @@ impl Structure {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn metadata_files_are_not_playbook_candidates() {
+        assert!(!is_playbook_candidate("requirements.yml"));
+        assert!(!is_playbook_candidate("galaxy.yaml"));
+        assert!(!is_playbook_candidate("hosts.yml"));
+        assert!(!is_playbook_candidate("inventory.yml"));
+        assert!(is_playbook_candidate("site.yml"));
+    }
 
     #[test]
     fn collection_identity_does_not_guess_from_arbitrary_paths() {
