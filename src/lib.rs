@@ -518,6 +518,26 @@ fn enclosing_module_key(
         })
 }
 
+fn valid_module_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if name.contains('.') {
+        is_module_fqcn(name)
+    } else {
+        name.bytes().all(util::is_ident)
+    }
+}
+
+fn safe_path_arg(path: String) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path
+    }
+}
+
 /// Whether a key looks like an Ansible module FQCN (`namespace.collection.module`),
 /// even when its collection is not present in the open project.
 fn is_module_fqcn(name: &str) -> bool {
@@ -896,7 +916,11 @@ impl AnsiblePlugin {
         project: Option<&Project>,
         allow_slow: bool,
     ) -> Option<modules::ModuleDoc> {
-        let key = name.trim().to_ascii_lowercase();
+        let name = name.trim();
+        if !valid_module_name(name) {
+            return None;
+        }
+        let key = name.to_ascii_lowercase();
         if let Some(doc) = self.doc_cache.get(&key) {
             return Some(doc.clone());
         }
@@ -1211,7 +1235,7 @@ impl AnsiblePlugin {
             .unwrap_or_else(|| "ansible-lint".to_string());
         let mut args = vec!["-f".to_string(), "json".to_string()];
         if let Some(target) = &target {
-            args.push(util::display_path(&root, target));
+            args.push(safe_path_arg(util::display_path(&root, target)));
         }
         let output = project.run_process(&executable, &args, None)?;
         let issues = match lint::parse_json(&output.stdout) {
@@ -1428,7 +1452,7 @@ impl Plugin for AnsiblePlugin {
                     .or_else(|| ctx.editor().map(|e| e.path()))
                     .ok_or_else(|| Error::Invalid("select a playbook first".into()))?;
                 let root = project.root()?;
-                let rel = util::display_path(&root, &path);
+                let rel = safe_path_arg(util::display_path(&root, &path));
                 let command = HostCommand::new("ansible-playbook").arg(&rel);
                 host::open_terminal_session_in(
                     "ansible-playbook",
@@ -3235,6 +3259,16 @@ mod tests {
         assert!(range.markdown.contains("range(stop)"));
         let length = HoverProvider::hover(&mut plugin, &doc, position_of(text, "length")).unwrap();
         assert!(length.markdown.contains("number of items"));
+    }
+
+    #[test]
+    fn process_arguments_reject_option_injection() {
+        assert!(!valid_module_name("--list"));
+        assert!(!valid_module_name("foo/bar"));
+        assert!(valid_module_name("copy"));
+        assert!(valid_module_name("ansible.builtin.copy"));
+        assert_eq!(safe_path_arg("-task.yml".into()), "./-task.yml");
+        assert_eq!(safe_path_arg("task.yml".into()), "task.yml");
     }
 
     #[test]
