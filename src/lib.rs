@@ -850,6 +850,12 @@ impl AnsiblePlugin {
         }
     }
 
+    fn cache_vault_password(&mut self, path: &str, password: &str) {
+        self.remove_vault_password(path);
+        self.vault_passwords
+            .insert(path.to_string(), password.as_bytes().to_vec());
+    }
+
     fn load_installed_modules(&mut self, project: &Project) {
         if self.installed_modules.is_some() {
             return;
@@ -1692,8 +1698,7 @@ impl AnsiblePlugin {
                                 save: true,
                             }],
                         })?;
-                        self.vault_passwords
-                            .insert(path.to_string(), password.as_bytes().to_vec());
+                        self.cache_vault_password(path, password);
                     }
                     VaultAction::Decrypt => {
                         if !host::confirm(
@@ -4182,6 +4187,19 @@ mod tests {
         );
         assert!(lint_diagnostic_path("/p", "../../outside.yml").is_none());
         assert!(lint_diagnostic_path("/p", "/outside.yml").is_none());
+    }
+
+    #[test]
+    fn replacing_cached_vault_password_keeps_only_the_new_session() {
+        let mut plugin = AnsiblePlugin::default();
+        plugin
+            .vault_passwords
+            .insert("/p/secret.yml".into(), b"old-password".to_vec());
+        plugin.cache_vault_password("/p/secret.yml", "new-password");
+        assert_eq!(
+            plugin.vault_passwords.get("/p/secret.yml").unwrap(),
+            b"new-password"
+        );
     }
 
     #[test]
