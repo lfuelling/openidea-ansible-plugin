@@ -951,6 +951,8 @@ pub struct AnsiblePlugin {
     installed_modules: Option<HashSet<String>>,
     /// Project root the installed module list belongs to.
     installed_modules_root: Option<String>,
+    /// Whether installed-module discovery has been attempted at all.
+    installed_modules_attempted: bool,
     pending_vault: Option<PendingVault>,
     vault_passwords: HashMap<String, Vec<u8>>,
     doc_cache: HashMap<String, modules::ModuleDoc>,
@@ -985,6 +987,7 @@ impl AnsiblePlugin {
         let Ok(root) = project.root() else {
             return;
         };
+        self.installed_modules_attempted = true;
         if self.installed_modules.is_some()
             && self.installed_modules_root.as_deref() == Some(root.as_str())
         {
@@ -1138,15 +1141,40 @@ impl AnsiblePlugin {
     }
 
     fn ensure_cache(&mut self, project: &Project, refresh: bool) -> Result<(), Error> {
+        self.ensure_cache_inner(project, refresh, true)
+    }
+
+    /// Providers run under a tight host budget, so they never start the slow
+    /// installed-module discovery process themselves.
+    fn ensure_cache_for_provider(
+        &mut self,
+        project: &Project,
+        refresh: bool,
+    ) -> Result<(), Error> {
+        self.ensure_cache_inner(project, refresh, false)
+    }
+
+    fn ensure_cache_inner(
+        &mut self,
+        project: &Project,
+        refresh: bool,
+        load_installed: bool,
+    ) -> Result<(), Error> {
         let root = project.root()?;
         let generation = project.generation().unwrap_or(0);
         let root_changed = self.cache.as_ref().is_some_and(|c| c.root != root);
-        let installed_root_changed = self
-            .installed_modules_root
-            .as_deref()
-            .is_some_and(|installed_root| installed_root != root);
-        if root_changed || installed_root_changed {
+        let installed_root_changed = load_installed
+            && self
+                .installed_modules_root
+                .as_deref()
+                .is_some_and(|installed_root| installed_root != root);
+        if root_changed {
             self.cache = None;
+            self.doc_cache.clear();
+            if load_installed {
+                self.clear_installed_modules();
+            }
+        } else if installed_root_changed {
             self.clear_installed_modules();
             self.doc_cache.clear();
         }
@@ -1206,13 +1234,15 @@ impl AnsiblePlugin {
             handlers,
             inventory,
         });
-        self.load_installed_modules(project);
+        if load_installed {
+            self.load_installed_modules(project);
+        }
         Ok(())
     }
 
     fn index_for_path(&mut self, path: &str) -> Option<&VarIndex> {
         let project = host::project_of(path)?;
-        if self.ensure_cache(&project, false).is_err() {
+        if self.ensure_cache_for_provider(&project, false).is_err() {
             return None;
         }
         self.cache.as_ref().map(|c| &c.index)
@@ -1524,6 +1554,8 @@ impl Plugin for AnsiblePlugin {
             && let Some(project) = projects.first()
         {
             self.load_installed_modules(project);
+        } else {
+            self.installed_modules_attempted = true;
         }
         Ok(())
     }
@@ -1533,6 +1565,7 @@ impl Plugin for AnsiblePlugin {
         self.pending_vault = None;
         self.cache = None;
         self.clear_installed_modules();
+        self.installed_modules_attempted = false;
         self.doc_cache.clear();
         self.lint_paths.clear();
     }
@@ -2141,7 +2174,7 @@ impl Providers for AnsiblePlugin {
         let task_context = is_task_context(&doc.path);
         let project = host::project_of(&doc.path);
         if let Some(project) = &project {
-            let _ = self.ensure_cache(project, false);
+            let _ = self.ensure_cache_for_provider(project, false);
         }
         let cache = self.cache.as_ref();
         let builtins;
@@ -2255,7 +2288,7 @@ impl LanguageFeatures for AnsiblePlugin {
         }
         let project = host::project_of(&doc.path);
         if let Some(project) = &project {
-            let _ = self.ensure_cache(project, false);
+            let _ = self.ensure_cache_for_provider(project, false);
         }
         let cache = self.cache.as_ref();
         let builtins;
@@ -2461,7 +2494,7 @@ impl LanguageFeatures for AnsiblePlugin {
             return Vec::new();
         }
         if let Some(project) = host::project_of(&doc.path) {
-            let _ = self.ensure_cache(&project, false);
+            let _ = self.ensure_cache_for_provider(&project, false);
         }
         match self.cache.as_ref() {
             Some(cache) => yaml_symbols(doc, &cache.modules),
@@ -2705,7 +2738,7 @@ impl HoverProvider for AnsiblePlugin {
         }
         let project = host::project_of(&doc.path);
         if let Some(project) = &project {
-            let _ = self.ensure_cache(project, false);
+            let _ = self.ensure_cache_for_provider(project, false);
         }
         let task_context = is_task_context(&doc.path);
         let (enclosing_key, inside_module, in_data_mapping) = if !task_context {
@@ -2909,7 +2942,7 @@ impl SemanticTokens for AnsiblePlugin {
             }
 
             if let Some(project) = host::project_of(&doc.path) {
-                let _ = self.ensure_cache(&project, false);
+                let _ = self.ensure_cache_for_provider(&project, false);
             }
             let builtins;
             let registry = match self.cache.as_ref() {
@@ -3044,7 +3077,7 @@ impl SearchProvider for AnsiblePlugin {
         match category {
             "ansible-modules" => {
                 if let Some(project) = ctx.project() {
-                    let _ = self.ensure_cache(&project, false);
+                    let _ = self.ensure_cache_for_provider(&project, false);
                 }
                 let builtins;
                 let registry = match self.cache.as_ref() {
@@ -3075,7 +3108,7 @@ impl SearchProvider for AnsiblePlugin {
             }
             "ansible-variables" => {
                 if let Some(project) = ctx.project()
-                    && self.ensure_cache(&project, false).is_ok()
+                    && self.ensure_cache_for_provider(&project, false).is_ok()
                     && let Some(cache) = &self.cache
                 {
                     for name in cache.index.names() {
@@ -3115,7 +3148,7 @@ impl SearchProvider for AnsiblePlugin {
             }
             "ansible-roles" => {
                 if let Some(project) = ctx.project()
-                    && self.ensure_cache(&project, false).is_ok()
+                    && self.ensure_cache_for_provider(&project, false).is_ok()
                     && let Some(cache) = &self.cache
                 {
                     for role in &cache.structure.roles {
@@ -3303,7 +3336,7 @@ impl SyntaxDecorations for AnsiblePlugin {
             clear_missing_module_decorations(&doc.path);
             return Vec::new();
         }
-        let _ = self.ensure_cache(&project, false);
+        let _ = self.ensure_cache_for_provider(&project, false);
         let builtins;
         let registry = match self.cache.as_ref() {
             Some(cache) => &cache.modules,
@@ -3330,8 +3363,12 @@ impl SyntaxDecorations for AnsiblePlugin {
             let in_data_mapping = stack
                 .iter()
                 .any(|(_, is_module, name)| !*is_module && is_data_mapping_key(name));
-            let known_module = task_context && self.module_known(&key.key, registry);
             let fqcn = task_context && is_module_fqcn(&key.key);
+            let installed_unknown =
+                self.installed_modules.is_none() && self.installed_modules_attempted;
+            let known_module = task_context
+                && (self.module_known(&key.key, registry)
+                    || (fqcn && installed_unknown));
             let is_module = !inside_module && !in_data_mapping && (known_module || fqcn);
             if is_module {
                 let (dark, light) = if known_module {
@@ -4277,6 +4314,56 @@ mod tests {
                 .map(|t| t.kind)
         };
         assert_ne!(kind_at(4, 8), Some(TokenKind::Property));
+    }
+
+    #[test]
+    fn provider_cache_keeps_installed_modules_across_project_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:ansible-doc",
+        ]);
+        mock.add_project("/p");
+        mock.add_project("/q");
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/q/site.yml",
+            "- community.general.ufw:\n    state: enabled\n",
+        );
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        mock.on_process("ansible-doc", move |args, _| {
+            assert!(args.iter().any(|arg| *arg == "--list"));
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: r#"{"community.general.ufw":"Manage firewall rules"}"#.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        plugin.activate(&Context::default()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let request = SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/q/site.yml".into(),
+                language: "yaml".into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let marks = SyntaxDecorations::syntax_decorations(&mut plugin, &request);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(marks.iter().any(|mark| {
+            mark.range.start.line == 0
+                && mark.foreground.as_ref().is_some_and(|f| f.dark == MODULE_YELLOW_DARK)
+        }));
+        assert!(
+            mock.styled_decorations()
+                .values()
+                .all(|items| items.is_empty())
+        );
     }
 
     #[test]
