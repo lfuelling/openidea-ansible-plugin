@@ -579,7 +579,7 @@ pub static FILTERS: &[Doc] = &[
     Doc {
         name: "ternary",
         summary: "Choose between two values.",
-        details: "`value ? true_val : false_val` returns `true_val` when the condition is true, otherwise `false_val`.",
+        details: "`condition | ternary(true_val, false_val)` returns `true_val` when the condition is true, otherwise `false_val`.",
         source: "Ansible built-in filter",
     },
     Doc {
