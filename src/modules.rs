@@ -943,11 +943,12 @@ impl ModuleDoc {
             if left.contains('.') {
                 fqcn = left.trim().to_string();
             }
-            summary = right
-                .trim_start_matches([' ', '–', '-', '—', ':'])
-                .split(" — ")
-                .next()
-                .unwrap_or("")
+            let summary_text = right.trim_start_matches([' ', '–', '-', '—', ':']);
+            summary = summary_text
+                .split_once(" — ")
+                .or_else(|| summary_text.split_once(" – "))
+                .map(|(summary, _)| summary)
+                .unwrap_or(summary_text)
                 .trim()
                 .to_string();
         }
@@ -1042,6 +1043,52 @@ fn extract_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str>
     Some(&rest[..end])
 }
 
+fn decode_html_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "nbsp" => Some(' '),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        "ldquo" => Some('“'),
+        "rdquo" => Some('”'),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+        }
+        _ if entity.starts_with('#') => entity[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(semi) = after.find(';')
+            && let Some(ch) = decode_html_entity(&after[..semi])
+        {
+            out.push(ch);
+            rest = &after[semi + 1..];
+            continue;
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn html_text(fragment: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
@@ -1056,13 +1103,7 @@ fn html_text(fragment: &str) -> String {
             _ => {}
         }
     }
-    let out = out
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+    let out = decode_html_entities(&out);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1510,6 +1551,14 @@ options:
         let note = doc.param("note").unwrap();
         assert!(note.description.contains("First line."));
         assert!(note.description.contains("Second line."));
+    }
+
+    #[test]
+    fn online_html_decodes_entities_in_title_and_text() {
+        let html = r#"<html><head><title>ansible.builtin.copy module – Copy files &mdash; Ansible Community Documentation</title></head><body><section id="synopsis"><p>Use &#64; and &amp;lt; safely.</p></section></body></html>"#;
+        let doc = ModuleDoc::from_online_html("ansible.builtin.copy", html).unwrap();
+        assert_eq!(doc.summary, "Copy files");
+        assert!(doc.description.contains("@ and &lt; safely"));
     }
 
     #[test]
