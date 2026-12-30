@@ -574,7 +574,7 @@ fn yaml_symbols(doc: &Document, registry: &modules::ModuleRegistry) -> Vec<Docum
 
 /// Whether `doc` is a virtual document the host created for an injected
 /// language. The host asks providers for both the injected document and the
-/// outer editor document, so answering on the virtual one duplicates hovers.
+/// outer editor document, so answering on the virtual one duplicates results.
 fn is_injected_document(doc: &Document) -> bool {
     let path = doc.path.replace('\\', "/").to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path);
@@ -584,7 +584,19 @@ fn is_injected_document(doc: &Document) -> bool {
     let jinja = doc.language.eq_ignore_ascii_case("jinja")
         || doc.language.eq_ignore_ascii_case("jinja2")
         || doc.language.eq_ignore_ascii_case("j2");
-    jinja != template
+    if jinja {
+        if template {
+            return false;
+        }
+        return name.ends_with(".yml")
+            || name.ends_with(".yaml")
+            || name.ends_with(".json")
+            || name.ends_with(".ini")
+            || name == "hosts"
+            || name == "inventory"
+            || name.starts_with("inventory.");
+    }
+    template
 }
 
 fn underlying_language(path: &str, text: &str) -> Option<String> {
@@ -1583,7 +1595,10 @@ impl Providers for AnsiblePlugin {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         let starts = line_starts(&doc.text);
@@ -1680,7 +1695,10 @@ impl Providers for AnsiblePlugin {
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         let starts = line_starts(&doc.text);
@@ -1779,7 +1797,10 @@ impl Providers for AnsiblePlugin {
 
 impl LanguageFeatures for AnsiblePlugin {
     fn document_links(&mut self, doc: &Document) -> Vec<DocumentLink> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         let project = host::project_of(&doc.path);
@@ -1933,7 +1954,10 @@ impl LanguageFeatures for AnsiblePlugin {
     }
 
     fn document_highlights(&mut self, doc: &Document, at: Position) -> Vec<FeatureHighlight> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         let starts = line_starts(&doc.text);
@@ -1965,14 +1989,20 @@ impl LanguageFeatures for AnsiblePlugin {
     }
 
     fn folding(&mut self, doc: &Document) -> Vec<FoldRange> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         yaml_folds(&doc.text)
     }
 
     fn document_symbols(&mut self, doc: &Document) -> Vec<DocumentSymbol> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         if let Some(project) = host::project_of(&doc.path) {
@@ -2019,7 +2049,10 @@ impl DocumentIndexer for AnsiblePlugin {
 
 impl Injections for AnsiblePlugin {
     fn injections(&mut self, doc: &Document) -> Vec<Injection> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language)
+            || vault::is_vault(&doc.text)
+            || is_injected_document(doc)
+        {
             return Vec::new();
         }
         let starts = line_starts(&doc.text);
@@ -2085,7 +2118,7 @@ impl DiagnosticsProvider for AnsiblePlugin {
             }
             return Vec::new();
         }
-        if !relevant_language(&doc.language) {
+        if !relevant_language(&doc.language) || is_injected_document(doc) {
             return Vec::new();
         }
         let starts = line_starts(&doc.text);
@@ -2307,6 +2340,9 @@ impl HoverProvider for AnsiblePlugin {
 
 impl SemanticTokens for AnsiblePlugin {
     fn semantic_tokens(&mut self, doc: &Document) -> Vec<SemanticToken> {
+        if is_injected_document(doc) {
+            return Vec::new();
+        }
         // (start, end, kind, modifiers, priority): higher priority wins on a shared range.
         let starts = line_starts(&doc.text);
         let mut raw: Vec<(usize, usize, TokenKind, Vec<TokenModifier>, u8)> = Vec::new();
@@ -3038,6 +3074,31 @@ mod tests {
                 position_of(text, "trim")
             )
             .is_none()
+        );
+        assert!(
+            DiagnosticsProvider::diagnostics(&mut plugin, &injected_jinja).is_empty()
+        );
+        assert!(
+            LanguageFeatures::document_links(&mut plugin, &injected_jinja).is_empty()
+        );
+        assert!(
+            Providers::completion(&mut plugin, &injected_jinja, position_of(text, "trim"), None)
+                .is_empty()
+        );
+        let extensionless_text = "{{ items | trim }}\n";
+        let extensionless = Document {
+            path: "/p/templates/nginx.conf".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: extensionless_text.into(),
+        };
+        assert!(
+            HoverProvider::hover(
+                &mut plugin,
+                &extensionless,
+                position_of(extensionless_text, "trim")
+            )
+            .is_some()
         );
         let template_text = "{{ items | trim }}\n";
         let template = Document {
