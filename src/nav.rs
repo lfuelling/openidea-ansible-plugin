@@ -460,7 +460,10 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
             stack.pop();
         }
         let enclosing = stack.iter().rev().find_map(|(_, module)| module.as_deref());
-        if let Some(module) = registry.find(&key.key) {
+        let file_argument = key.key == "file" && enclosing.is_some();
+        if !file_argument
+            && let Some(module) = registry.find(&key.key)
+        {
             let short = module.name.as_str();
             if matches!(
                 short,
@@ -755,6 +758,20 @@ mod tests {
         let refs = handler_refs("- copy:\n    src: x\n  notify: [Restart web, Reload service]\n");
         let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["Restart web", "Reload service"]);
+    }
+
+    #[test]
+    fn include_module_file_arguments_are_resolved() {
+        let registry = ModuleRegistry::new();
+        let refs = file_refs(
+            "include_tasks:\n  file: tasks.yml\ninclude_vars:\n  file: vars.yml\n",
+            &registry,
+        );
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].value, "tasks.yml");
+        assert_eq!(refs[0].kind, FileRefKind::Tasks);
+        assert_eq!(refs[1].value, "vars.yml");
+        assert_eq!(refs[1].kind, FileRefKind::Vars);
     }
 
     #[test]
