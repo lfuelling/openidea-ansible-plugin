@@ -753,27 +753,37 @@ impl ModuleDoc {
         if self.params.is_empty() {
             out.push_str("_No parameters._\n");
         } else {
-            out.push_str(
-                "| Parameter | Type | Required | Default | Description |\n|---|---|---|---|---|\n",
-            );
-            let cell = |value: &str| {
-                value
-                    .replace("\r\n", "<br>")
-                    .replace('\n', "<br>")
-                    .replace('|', "\\|")
-            };
+            out.push_str("**Parameters**\n\n");
             for p in &self.params {
-                out.push_str(&format!(
-                    "| {} | {} | {} | {} | {} |\n",
-                    inline_code(&cell(&p.name)),
-                    cell(&escape_markdown_text(&p.ty)),
-                    if p.required { "yes" } else { "" },
-                    p.default
-                        .as_deref()
-                        .map(|d| inline_code(&cell(d)))
-                        .unwrap_or_default(),
-                    cell(&p.description)
-                ));
+                out.push_str(&format!("- **{}**", inline_code(&p.name)));
+                let mut meta = Vec::new();
+                if !p.ty.is_empty() {
+                    meta.push(inline_code(&p.ty));
+                }
+                if p.required {
+                    meta.push("required".to_string());
+                }
+                if !meta.is_empty() {
+                    out.push_str(&format!(" ({})", meta.join(", ")));
+                }
+                if !p.description.is_empty() {
+                    out.push_str(": ");
+                    out.push_str(&p.description.replace('\n', "\n  "));
+                }
+                out.push('\n');
+                if let Some(default) = &p.default {
+                    out.push_str(&format!("  - Default: {}\n", inline_code(default)));
+                }
+                if !p.choices.is_empty() {
+                    out.push_str(&format!(
+                        "  - Choices: {}\n",
+                        p.choices
+                            .iter()
+                            .map(|choice| inline_code(choice))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
             }
         }
         out
@@ -1680,7 +1690,9 @@ mod tests {
     fn renders_parameters() {
         let registry = ModuleRegistry::new();
         let module = registry.find("copy").unwrap();
-        assert!(module.render().contains("| `dest` |"));
+        let rendered = module.render();
+        assert!(rendered.contains("- **`dest`** (required):"));
+        assert!(!rendered.contains("| Parameter |"));
         assert!(module.render_param("mode").unwrap().contains("Optional"));
     }
 
@@ -1955,16 +1967,16 @@ options:
     }
 
     #[test]
-    fn markdown_table_escapes_pipes_and_newlines() {
+    fn parameter_lists_keep_multiline_descriptions_readable() {
         let json = r#"{"ansible.builtin.copy":{"doc":{"module":"ansible.builtin.copy","short_description":"Copy","options":{"dest":{"description":["First line.","Second | line."],"type":"path"}}}}}"#;
         let doc = ModuleDoc::from_ansible_doc_json("copy", json).unwrap();
         let rendered = doc.render();
-        assert!(rendered.contains("First line.<br><br>Second \\| line."));
-        let row = rendered
-            .lines()
-            .find(|line| line.starts_with("| `dest`"))
-            .unwrap();
-        assert_eq!(row.matches(" | ").count(), 4);
+        assert!(
+            rendered
+                .contains("- **`dest`** (`path`): First line.\n  \n  Second | line.")
+        );
+        assert!(!rendered.contains("| Parameter |"));
+        assert!(!rendered.contains("|---|"));
     }
 
     #[test]
