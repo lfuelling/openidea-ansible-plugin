@@ -822,6 +822,20 @@ fn json_text(value: &serde_json::Value) -> String {
     }
 }
 
+fn json_plain_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(json_plain_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 fn push_escaped_markdown(out: &mut String, ch: char) {
     match ch {
         '\\' => out.push_str("\\\\"),
@@ -1013,12 +1027,12 @@ impl ModuleDoc {
                 let default = info
                     .get("default")
                     .filter(|value| !value.is_null())
-                    .map(json_text)
+                    .map(json_plain_text)
                     .filter(|value| !value.is_empty());
                 let choices = info
                     .get("choices")
                     .and_then(|value| value.as_array())
-                    .map(|items| items.iter().map(json_text).collect())
+                    .map(|items| items.iter().map(json_plain_text).collect())
                     .unwrap_or_default();
                 params.push(ParamDoc {
                     name: param_name.clone(),
@@ -1684,6 +1698,18 @@ mod tests {
         let state = doc.param("state").unwrap();
         assert_eq!(state.choices, vec!["present", "absent"]);
         assert_eq!(state.default.as_deref(), Some("present"));
+    }
+
+    #[test]
+    fn ansible_doc_json_choices_and_defaults_keep_literal_text() {
+        let json = r#"{"ansible.builtin.copy":{"doc":{"module":"ansible.builtin.copy","short_description":"Copy","options":{"state":{"description":"State.","choices":["read_write","a*b"],"default":"read_write","type":"str"}}}}}"#;
+        let doc = ModuleDoc::from_ansible_doc_json("copy", json).unwrap();
+        let state = doc.param("state").unwrap();
+        assert_eq!(state.choices, vec!["read_write", "a*b"]);
+        assert_eq!(state.default.as_deref(), Some("read_write"));
+        let rendered = doc.render_param("state").unwrap();
+        assert!(rendered.contains("`read_write`"));
+        assert!(!rendered.contains("read\\_write"));
     }
 
     #[test]
