@@ -823,12 +823,24 @@ pub struct AnsiblePlugin {
     /// collections outside the open project.
     installed_modules: Option<HashSet<String>>,
     pending_vault: Option<PendingVault>,
-    vault_passwords: HashMap<String, String>,
+    vault_passwords: HashMap<String, Vec<u8>>,
     doc_cache: HashMap<String, modules::ModuleDoc>,
     lint_paths: HashSet<String>,
 }
 
 impl AnsiblePlugin {
+    fn clear_vault_passwords(&mut self) {
+        for (_, mut password) in self.vault_passwords.drain() {
+            password.fill(0);
+        }
+    }
+
+    fn remove_vault_password(&mut self, path: &str) {
+        if let Some(mut password) = self.vault_passwords.remove(path) {
+            password.fill(0);
+        }
+    }
+
     fn load_installed_modules(&mut self, project: &Project) {
         if self.installed_modules.is_some() {
             return;
@@ -1353,7 +1365,7 @@ impl Plugin for AnsiblePlugin {
     }
 
     fn deactivate(&mut self) {
-        self.vault_passwords.clear();
+        self.clear_vault_passwords();
         self.pending_vault = None;
     }
 
@@ -1494,8 +1506,9 @@ impl Plugin for AnsiblePlugin {
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
             if matches!(event, Event::ProjectClosed(_)) {
-                self.vault_passwords.clear();
+                self.clear_vault_passwords();
                 self.pending_vault = None;
+                let _ = host::output_clear("Ansible Vault");
                 continue;
             }
             if let Event::Other { kind, data } = event
@@ -1628,8 +1641,6 @@ impl AnsiblePlugin {
                         let _ = host::output_reveal("Ansible Vault");
                     }
                     VaultAction::Edit => {
-                        self.vault_passwords
-                            .insert(path.to_string(), password.to_string());
                         let file_name = path.rsplit('/').next().unwrap_or(path).to_string();
                         let lower = path.to_ascii_lowercase();
                         let language = if lower.ends_with(".yml") || lower.ends_with(".yaml") {
@@ -1656,6 +1667,8 @@ impl AnsiblePlugin {
                                 save: true,
                             }],
                         })?;
+                        self.vault_passwords
+                            .insert(path.to_string(), password.as_bytes().to_vec());
                     }
                     VaultAction::Decrypt => {
                         if !host::confirm(
@@ -1676,7 +1689,7 @@ impl AnsiblePlugin {
     fn handle_vault_action_event(
         &mut self,
         action: ContentTabAction,
-        ctx: &Invocation,
+        _ctx: &Invocation,
     ) -> Result<(), Error> {
         let Some(path) = action.key.strip_prefix("ansible-vault-edit:") else {
             return Ok(());
@@ -1684,7 +1697,7 @@ impl AnsiblePlugin {
         if action.action != "save" {
             return Ok(());
         }
-        let Some(password) = self.vault_passwords.get(path).cloned() else {
+        let Some(mut password) = self.vault_passwords.get(path).cloned() else {
             let _ = host::reply_content_tab(
                 &action.request_id,
                 &ContentTabReply {
@@ -1694,8 +1707,8 @@ impl AnsiblePlugin {
             );
             return Ok(());
         };
-        let project = host::project_of(path).or_else(|| ctx.project());
-        let Some(project) = project else {
+        let Some(project) = host::project_of(path) else {
+            password.fill(0);
             let _ = host::reply_content_tab(
                 &action.request_id,
                 &ContentTabReply {
@@ -1708,6 +1721,7 @@ impl AnsiblePlugin {
         let text = match project.read_file(path) {
             Ok(text) => text,
             Err(error) => {
+                password.fill(0);
                 let _ = host::reply_content_tab(
                     &action.request_id,
                     &ContentTabReply {
@@ -1719,12 +1733,16 @@ impl AnsiblePlugin {
             }
         };
         let id = vault::vault_id(&text);
-        match vault::encrypt_with_id(&action.content, &password, id.as_deref())
-            .map_err(Error::Failed)
-            .and_then(|encrypted| project.write_file(path, &encrypted))
-        {
+        let result = match std::str::from_utf8(&password) {
+            Ok(password_str) => vault::encrypt_with_id(&action.content, password_str, id.as_deref())
+                .map_err(Error::Failed)
+                .and_then(|encrypted| project.write_file(path, &encrypted)),
+            Err(_) => Err(Error::Failed("vault password is not UTF-8".into())),
+        };
+        password.fill(0);
+        match result {
             Ok(()) => {
-                self.vault_passwords.remove(path);
+                self.remove_vault_password(path);
                 let _ = host::reply_content_tab(
                     &action.request_id,
                     &ContentTabReply {

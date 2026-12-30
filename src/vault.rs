@@ -23,17 +23,32 @@ pub fn is_vault(text: &str) -> bool {
     text.trim_start().starts_with("$ANSIBLE_VAULT;")
 }
 
+fn valid_vault_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+}
+
 /// The vault id from a header such as `$ANSIBLE_VAULT;1.2;AES256;dev`, if any.
 pub fn vault_id(text: &str) -> Option<String> {
-    let header = text.lines().next()?;
-    let mut parts = header.trim().split(';');
-    let _ = parts.next();
-    let _version = parts.next()?;
-    let _cipher = parts.next()?;
-    parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    let header = text.lines().next()?.trim();
+    let mut parts = header.split(';');
+    if parts.next()? != "$ANSIBLE_VAULT" {
+        return None;
+    }
+    let version = parts.next()?;
+    if version != "1.1" && version != "1.2" {
+        return None;
+    }
+    if parts.next()? != "AES256" {
+        return None;
+    }
+    let id = parts.next()?;
+    if parts.next().is_some() || !valid_vault_id(id) {
+        return None;
+    }
+    Some(id.to_string())
 }
 
 /// The header line of a vault text.
@@ -109,6 +124,11 @@ pub fn encrypt_with_id(
     password: &str,
     id: Option<&str>,
 ) -> Result<String, String> {
+    if let Some(id) = id
+        && !valid_vault_id(id)
+    {
+        return Err("invalid vault id".into());
+    }
     let mut salt = [0u8; SALT_LEN];
     random_bytes(&mut salt)?;
     let sealed = seal(plaintext, password, &salt)?;
@@ -121,8 +141,16 @@ pub fn encrypt_with_id(
 pub fn decrypt(text: &str, password: &str) -> Result<String, String> {
     let header = header(text).ok_or("not an Ansible Vault file")?;
     let parts: Vec<&str> = header.split(';').collect();
-    if parts.len() < 3 || parts[2] != "AES256" {
+    if parts.len() < 3
+        || parts.len() > 4
+        || parts[0] != "$ANSIBLE_VAULT"
+        || (parts[1] != "1.1" && parts[1] != "1.2")
+        || parts[2] != "AES256"
+    {
         return Err(format!("unsupported vault header: {header}"));
+    }
+    if parts.len() == 4 && !valid_vault_id(parts[3]) {
+        return Err("invalid vault id in header".into());
     }
     let body: String = text
         .lines()
@@ -137,10 +165,19 @@ pub fn decrypt(text: &str, password: &str) -> Result<String, String> {
         return Err("vault payload is missing salt, HMAC or ciphertext".into());
     };
     let salt = hex::decode(salt).map_err(|e| format!("invalid vault salt: {e}"))?;
+    if salt.len() != SALT_LEN {
+        return Err("invalid vault salt length".into());
+    }
     let tag = hex::decode(tag).map_err(|e| format!("invalid vault HMAC: {e}"))?;
+    if tag.len() != 32 {
+        return Err("invalid vault HMAC length".into());
+    }
     let mut data = hex::decode(data).map_err(|e| format!("invalid vault ciphertext: {e}"))?;
     if data.is_empty() || data.len() % 16 != 0 {
         return Err("vault ciphertext is truncated".into());
+    }
+    if fields.next().is_some() {
+        return Err("vault payload has extra fields".into());
     }
     let derived = derive(password, &salt);
     let (key1, key2, iv) = (&derived[0..32], &derived[32..64], &derived[64..80]);
@@ -212,5 +249,23 @@ mod tests {
             Some("dev")
         );
         assert_eq!(vault_id(HEADER), None);
+        assert_eq!(vault_id("$ANSIBLE_VAULT;9.9;AES256;dev\n00"), None);
+        assert_eq!(vault_id("$ANSIBLE_VAULT;1.2;AES256;bad id\n00"), None);
+    }
+
+    #[test]
+    fn rejects_malformed_vault_headers_and_payloads() {
+        let vault = encrypt("x", "pw").unwrap();
+        let bad_header = vault.replacen(HEADER, "$ANSIBLE_VAULT;9.9;AES256", 1);
+        assert!(decrypt(&bad_header, "pw").is_err());
+        let inner = format!(
+            "{}\n{}\n{}",
+            hex::encode([0u8; 31]),
+            hex::encode([0u8; 32]),
+            hex::encode([0u8; 16])
+        );
+        let bad_salt = format!("{HEADER}\n{}", hex::encode(inner));
+        assert!(decrypt(&bad_salt, "pw").is_err());
+        assert!(encrypt_with_id("x", "pw", Some("bad id")).is_err());
     }
 }
