@@ -325,14 +325,7 @@ pub struct VarRef {
     pub line: usize,
 }
 
-fn line_of_offset(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())]
-        .bytes()
-        .filter(|b| *b == b'\n')
-        .count()
-}
-
-fn push_def(out: &mut Vec<VarDef>, text: &str, name: &str, start: usize, end: usize) {
+fn push_def(out: &mut Vec<VarDef>, starts: &[usize], name: &str, start: usize, end: usize) {
     if name.is_empty() || name.starts_with('!') {
         return;
     }
@@ -340,13 +333,14 @@ fn push_def(out: &mut Vec<VarDef>, text: &str, name: &str, start: usize, end: us
         name: name.to_string(),
         start,
         end,
-        line: line_of_offset(text, start),
+        line: crate::util::line_of(starts, start),
     });
 }
 
 /// Variables defined by a YAML document.
 pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
     let mut out = Vec::new();
+    let starts = crate::util::line_starts(text);
     let kind = file_kind(path);
     let keys = scan_keys(text);
     match kind {
@@ -354,7 +348,7 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
             let min = keys.iter().map(|k| k.indent).min().unwrap_or(0);
             for k in &keys {
                 if k.indent == min {
-                    push_def(&mut out, text, &k.key, k.key_start, k.key_end);
+                    push_def(&mut out, &starts, &k.key, k.key_start, k.key_end);
                 }
             }
         }
@@ -362,7 +356,6 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
             out.extend(inventory_definitions(text));
         }
         FileKind::Playbook | FileKind::Other => {
-            let starts = crate::util::line_starts(text);
             let column = |k: &KeyLine| {
                 let line_start = starts.get(k.line).copied().unwrap_or(0);
                 let prefix = &text[line_start..k.key_start.min(text.len())];
@@ -385,7 +378,7 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                 if !prompts.is_empty() && k.key == "name" && !k.value.is_empty() {
                     push_def(
                         &mut out,
-                        text,
+                        &starts,
                         &k.value,
                         k.value_start,
                         k.value_start + k.value.len(),
@@ -406,7 +399,7 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                     false
                 };
                 if in_vars {
-                    push_def(&mut out, text, &k.key, k.key_start, k.key_end);
+                    push_def(&mut out, &starts, &k.key, k.key_start, k.key_end);
                 }
                 match k.key.as_str() {
                     "vars" | "defaults" => regions.push((col, None)),
@@ -418,7 +411,7 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                         {
                             push_def(
                                 &mut out,
-                                text,
+                                &starts,
                                 name,
                                 k.value_start,
                                 k.value_start + name.len(),
@@ -437,7 +430,7 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                             if let Some((name, _)) = part.split_once('=') {
                                 push_def(
                                     &mut out,
-                                    text,
+                                    &starts,
                                     name,
                                     part_start,
                                     part_start + name.len(),
@@ -454,7 +447,7 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                 {
                     push_def(
                         &mut out,
-                        text,
+                        &starts,
                         &k.value,
                         k.value_start,
                         k.value_start + k.value.len(),
@@ -483,7 +476,12 @@ fn scalar_inner(text: &str, start: usize, end: usize) -> Option<(usize, usize)> 
     (s < e).then_some((s, e))
 }
 
-fn value_ranges(text: &str, key: &KeyLine) -> Vec<(usize, usize)> {
+fn value_ranges(
+    text: &str,
+    key: &KeyLine,
+    starts: &[usize],
+    lines: &[&str],
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if !key.value.is_empty() {
         if key.value.starts_with('[') || key.value.starts_with('{') {
@@ -495,8 +493,6 @@ fn value_ranges(text: &str, key: &KeyLine) -> Vec<(usize, usize)> {
         }
         return out;
     }
-    let starts = crate::util::line_starts(text);
-    let lines: Vec<&str> = text.split('\n').collect();
     let mut line_no = key.line + 1;
     while line_no < lines.len() {
         let raw = lines[line_no];
@@ -529,6 +525,8 @@ fn value_ranges(text: &str, key: &KeyLine) -> Vec<(usize, usize)> {
 /// Values that Ansible evaluates as Jinja expressions without `{{ ... }}`.
 pub fn jinja_expression_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    let starts = crate::util::line_starts(text);
+    let lines: Vec<&str> = text.split('\n').collect();
     for key in scan_keys(text) {
         let bare = matches!(
             key.key.as_str(),
@@ -554,7 +552,7 @@ pub fn jinja_expression_ranges(text: &str) -> Vec<(usize, usize)> {
         if !bare {
             continue;
         }
-        for (start, end) in value_ranges(text, &key) {
+        for (start, end) in value_ranges(text, &key, &starts, &lines) {
             let value = &text[start..end];
             if value.contains("{{") || value.contains("{%") || value.contains("{#") {
                 continue;
@@ -568,13 +566,14 @@ pub fn jinja_expression_ranges(text: &str) -> Vec<(usize, usize)> {
 /// Variables referenced by a YAML document (Jinja references and bare loop/when values).
 pub fn references(text: &str) -> Vec<VarRef> {
     let mut out = Vec::new();
+    let starts = crate::util::line_starts(text);
     let info = jinja::analyze(text);
     for r in info.refs {
         out.push(VarRef {
             name: r.name,
             start: r.start,
             end: r.end,
-            line: line_of_offset(text, r.start),
+            line: crate::util::line_of(&starts, r.start),
         });
     }
     for k in scan_keys(text) {
@@ -615,7 +614,7 @@ pub fn references(text: &str) -> Vec<VarRef> {
                     name: r.name,
                     start: r.start,
                     end: r.end,
-                    line: line_of_offset(text, r.start),
+                    line: crate::util::line_of(&starts, r.start),
                 });
             }
         }
@@ -626,6 +625,7 @@ pub fn references(text: &str) -> Vec<VarRef> {
 /// `key=value` definitions in an INI inventory (`[group:vars]`, host lines).
 pub fn inventory_definitions(text: &str) -> Vec<VarDef> {
     let mut out = Vec::new();
+    let starts = crate::util::line_starts(text);
     let mut offset = 0;
     let mut vars_section = false;
     for raw in text.split('\n') {
@@ -645,7 +645,7 @@ pub fn inventory_definitions(text: &str) -> Vec<VarDef> {
             if let Some((key, value)) = line.split_once('=') {
                 let key = key.trim();
                 let key_start = base + raw[base - line_offset..].find(key).unwrap_or(0);
-                push_def(&mut out, text, key, key_start, key_start + key.len());
+                push_def(&mut out, &starts, key, key_start, key_start + key.len());
                 let _ = value;
             }
         } else {
@@ -656,7 +656,7 @@ pub fn inventory_definitions(text: &str) -> Vec<VarDef> {
                 }
                 if let Some((key, _)) = part.split_once('=') {
                     let key_start = base + raw[base - line_offset..].find(part).unwrap_or(0);
-                    push_def(&mut out, text, key, key_start, key_start + key.len());
+                    push_def(&mut out, &starts, key, key_start, key_start + key.len());
                 }
             }
         }

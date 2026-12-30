@@ -157,18 +157,25 @@ fn line_starts(text: &str) -> Vec<usize> {
     util::line_starts(text)
 }
 
-fn range_at(doc: &Document, start: usize, end: usize) -> Range {
-    util::range_from_offsets(&doc.text, start, end)
+fn range_at_with(doc: &Document, starts: &[usize], start: usize, end: usize) -> Range {
+    util::range(&doc.text, starts, start, end)
 }
 
 fn default_range() -> Range {
     Range::new(Position::new(0, 0), Position::new(0, 0))
 }
 
-fn local_def(name: &str, path: &str, text: &str, start: usize, end: usize, source: &str) -> VarDef {
-    let starts = line_starts(text);
-    let pos = util::position(text, &starts, start);
-    let end_pos = util::position(text, &starts, end);
+fn local_def(
+    name: &str,
+    path: &str,
+    text: &str,
+    starts: &[usize],
+    start: usize,
+    end: usize,
+    source: &str,
+) -> VarDef {
+    let pos = util::position(text, starts, start);
+    let end_pos = util::position(text, starts, end);
     VarDef {
         name: name.to_string(),
         path: path.to_string(),
@@ -183,13 +190,30 @@ fn local_def(name: &str, path: &str, text: &str, start: usize, end: usize, sourc
 
 /// Definitions visible inside one document.
 fn document_defs(doc: &Document) -> Vec<VarDef> {
+    let starts = line_starts(&doc.text);
     let mut defs: Vec<VarDef> = yaml_scan::definitions(&doc.text, &doc.path)
         .into_iter()
-        .map(|d| local_def(&d.name, &doc.path, &doc.text, d.start, d.end, "document"))
+        .map(|d| {
+            local_def(
+                &d.name,
+                &doc.path,
+                &doc.text,
+                &starts,
+                d.start,
+                d.end,
+                "document",
+            )
+        })
         .collect();
     for d in jinja::analyze(&doc.text).defs {
         defs.push(local_def(
-            &d.name, &doc.path, &doc.text, d.start, d.end, "template",
+            &d.name,
+            &doc.path,
+            &doc.text,
+            &starts,
+            d.start,
+            d.end,
+            "template",
         ));
     }
     defs.dedup_by(|a, b| a.name == b.name && a.line == b.line);
@@ -1639,7 +1663,7 @@ impl Providers for AnsiblePlugin {
             }
         };
         let replace = if word_end > word_start {
-            Some(range_at(doc, word_start, word_end))
+            Some(range_at_with(doc, &starts, word_start, word_end))
         } else {
             None
         };
@@ -1746,7 +1770,7 @@ impl Providers for AnsiblePlugin {
         if let Some(def) = local_def {
             return vec![Location {
                 path: doc.path.clone(),
-                range: range_at(doc, def.start, def.end),
+                range: range_at_with(doc, &starts, def.start, def.end),
             }];
         }
         Vec::new()
@@ -1771,6 +1795,7 @@ impl LanguageFeatures for AnsiblePlugin {
                 &builtins
             }
         };
+        let starts = line_starts(&doc.text);
         let doc_defs = document_defs(doc);
         let index = cache.map(|cache| &cache.index);
         let mut out = Vec::new();
@@ -1778,7 +1803,7 @@ impl LanguageFeatures for AnsiblePlugin {
             let defs = lookup_all(index, &doc_defs, &reference.name);
             if let Some(def) = nearest_var_def(&doc.path, reference.line, &defs) {
                 out.push(DocumentLink {
-                    range: range_at(doc, reference.start, reference.end),
+                    range: range_at_with(doc, &starts, reference.start, reference.end),
                     target: def.path.clone(),
                 });
                 if out.len() >= 2000 {
@@ -1792,7 +1817,7 @@ impl LanguageFeatures for AnsiblePlugin {
                     nav::resolve_file_ref(project, &cache.structure, &doc.path, &file_ref)
                 {
                     out.push(DocumentLink {
-                        range: range_at(doc, file_ref.start, file_ref.end),
+                        range: range_at_with(doc, &starts, file_ref.start, file_ref.end),
                         target,
                     });
                     if out.len() >= 2000 {
@@ -1805,7 +1830,7 @@ impl LanguageFeatures for AnsiblePlugin {
                     nav::find_handler(&cache.handlers, &doc.path, &handler_ref.name)
                 {
                     out.push(DocumentLink {
-                        range: range_at(doc, handler_ref.start, handler_ref.end),
+                        range: range_at_with(doc, &starts, handler_ref.start, handler_ref.end),
                         target: handler.path.clone(),
                     });
                     if out.len() >= 2000 {
@@ -1818,7 +1843,7 @@ impl LanguageFeatures for AnsiblePlugin {
                     nav::find_inventory_symbol(&cache.inventory, &doc.path, &host_ref.name)
                 {
                     out.push(DocumentLink {
-                        range: range_at(doc, host_ref.start, host_ref.end),
+                        range: range_at_with(doc, &starts, host_ref.start, host_ref.end),
                         target: symbol.path.clone(),
                     });
                     if out.len() >= 2000 {
@@ -1838,7 +1863,7 @@ impl LanguageFeatures for AnsiblePlugin {
                             format!("{}/tasks/main.yml", role.path.trim_end_matches('/'))
                         });
                     out.push(DocumentLink {
-                        range: range_at(doc, role_ref.start, role_ref.end),
+                        range: range_at_with(doc, &starts, role_ref.start, role_ref.end),
                         target,
                     });
                     if out.len() >= 2000 {
@@ -1850,7 +1875,7 @@ impl LanguageFeatures for AnsiblePlugin {
         for key in nav::module_call_keys(&doc.text, registry) {
             if let Some(url) = module_docs_url(&key.key, registry) {
                 out.push(DocumentLink {
-                    range: range_at(doc, key.key_start, key.key_end),
+                    range: range_at_with(doc, &starts, key.key_start, key.key_end),
                     target: url,
                 });
                 if out.len() >= 2000 {
@@ -1863,7 +1888,7 @@ impl LanguageFeatures for AnsiblePlugin {
                 plugin_docs_url(&value_ref.name, value_ref.kind.docs_suffix(), registry)
             {
                 out.push(DocumentLink {
-                    range: range_at(doc, value_ref.start, value_ref.end),
+                    range: range_at_with(doc, &starts, value_ref.start, value_ref.end),
                     target: url,
                 });
                 if out.len() >= 2000 {
@@ -1874,7 +1899,7 @@ impl LanguageFeatures for AnsiblePlugin {
         for collection in nav::collection_refs(&doc.text) {
             if let Some(url) = collection_docs_url(&collection.name) {
                 out.push(DocumentLink {
-                    range: range_at(doc, collection.start, collection.end),
+                    range: range_at_with(doc, &starts, collection.start, collection.end),
                     target: url,
                 });
                 if out.len() >= 2000 {
@@ -1885,7 +1910,7 @@ impl LanguageFeatures for AnsiblePlugin {
         for key in nav::module_default_keys(&doc.text) {
             if let Some(url) = module_docs_url(&key.key, registry) {
                 out.push(DocumentLink {
-                    range: range_at(doc, key.key_start, key.key_end),
+                    range: range_at_with(doc, &starts, key.key_start, key.key_end),
                     target: url,
                 });
                 if out.len() >= 2000 {
@@ -1896,7 +1921,7 @@ impl LanguageFeatures for AnsiblePlugin {
         for module_ref in nav::action_module_refs(&doc.text) {
             if let Some(url) = module_docs_url(&module_ref.name, registry) {
                 out.push(DocumentLink {
-                    range: range_at(doc, module_ref.start, module_ref.end),
+                    range: range_at_with(doc, &starts, module_ref.start, module_ref.end),
                     target: url,
                 });
                 if out.len() >= 2000 {
@@ -1923,7 +1948,7 @@ impl LanguageFeatures for AnsiblePlugin {
             .into_iter()
             .filter(|d| d.name == name)
             .map(|d| FeatureHighlight {
-                range: range_at(doc, d.start, d.end),
+                range: range_at_with(doc, &starts, d.start, d.end),
                 kind: "write".into(),
             })
             .collect();
@@ -1932,7 +1957,7 @@ impl LanguageFeatures for AnsiblePlugin {
                 .into_iter()
                 .filter(|r| r.name == name)
                 .map(|r| FeatureHighlight {
-                    range: range_at(doc, r.start, r.end),
+                    range: range_at_with(doc, &starts, r.start, r.end),
                     kind: "read".into(),
                 }),
         );
@@ -1997,6 +2022,7 @@ impl Injections for AnsiblePlugin {
         if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
             return Vec::new();
         }
+        let starts = line_starts(&doc.text);
         let spans = jinja::spans(&doc.text);
         if doc.language.eq_ignore_ascii_case("jinja")
             || doc.language.eq_ignore_ascii_case("jinja2")
@@ -2011,7 +2037,7 @@ impl Injections for AnsiblePlugin {
             return jinja::outside(&doc.text, &spans)
                 .into_iter()
                 .map(|(start, end)| Injection {
-                    range: range_at(doc, start, end),
+                    range: range_at_with(doc, &starts, start, end),
                     language: language.clone(),
                 })
                 .collect();
@@ -2020,7 +2046,7 @@ impl Injections for AnsiblePlugin {
             let mut out: Vec<Injection> = spans
                 .iter()
                 .map(|span| Injection {
-                    range: range_at(doc, span.start, span.end),
+                    range: range_at_with(doc, &starts, span.start, span.end),
                     language: "jinja".into(),
                 })
                 .collect();
@@ -2032,7 +2058,7 @@ impl Injections for AnsiblePlugin {
                     continue;
                 }
                 out.push(Injection {
-                    range: range_at(doc, start, end),
+                    range: range_at_with(doc, &starts, start, end),
                     language: "jinja".into(),
                 });
             }
@@ -2062,6 +2088,7 @@ impl DiagnosticsProvider for AnsiblePlugin {
         if !relevant_language(&doc.language) {
             return Vec::new();
         }
+        let starts = line_starts(&doc.text);
         let doc_defs = document_defs(doc);
         let local: HashSet<String> = doc_defs.iter().map(|d| d.name.clone()).collect();
         let index = self.index_for_path(&doc.path);
@@ -2075,7 +2102,7 @@ impl DiagnosticsProvider for AnsiblePlugin {
             }
             out.push(
                 Diagnostic::new(
-                    range_at(doc, reference.start, reference.end),
+                    range_at_with(doc, &starts, reference.start, reference.end),
                     Severity::Warning,
                     format!("Undefined variable `{}`", reference.name),
                 )
@@ -2168,7 +2195,7 @@ impl HoverProvider for AnsiblePlugin {
         };
         if let Some(kind) = callable {
             return Some(
-                Hover::new(jinja_docs::hover(kind, &word)).range(range_at(doc, start, end)),
+                Hover::new(jinja_docs::hover(kind, &word)).range(range_at_with(doc, &starts, start, end)),
             );
         }
         if let Some(reference) = jinja::ref_at(&doc.text, offset) {
@@ -2184,7 +2211,7 @@ impl HoverProvider for AnsiblePlugin {
                 }
                 md
             };
-            return Some(Hover::new(markdown).range(range_at(doc, reference.start, reference.end)));
+            return Some(Hover::new(markdown).range(range_at_with(doc, &starts, reference.start, reference.end)));
         }
         let project = host::project_of(&doc.path);
         if let Some(project) = &project {
@@ -2241,13 +2268,13 @@ impl HoverProvider for AnsiblePlugin {
         if let Some(candidate) = module_candidate
             && let Some(module) = self.resolve_module_doc(&candidate, project.as_ref(), true)
         {
-            return Some(Hover::new(module.render()).range(range_at(doc, start, end)));
+            return Some(Hover::new(module.render()).range(range_at_with(doc, &starts, start, end)));
         }
         if let Some(candidate) = param_candidate
             && let Some(module) = self.resolve_module_doc(&candidate, project.as_ref(), true)
             && let Some(markdown) = module.render_param(&word)
         {
-            return Some(Hover::new(markdown).range(range_at(doc, start, end)));
+            return Some(Hover::new(markdown).range(range_at_with(doc, &starts, start, end)));
         }
         if !inside_module
             && is_key_range(&doc.text, start, end)
@@ -2257,7 +2284,7 @@ impl HoverProvider for AnsiblePlugin {
             )
             && let Some(keyword) = keywords::find(&word)
         {
-            return Some(Hover::new(keyword.render()).range(range_at(doc, start, end)));
+            return Some(Hover::new(keyword.render()).range(range_at_with(doc, &starts, start, end)));
         }
         let doc_defs = document_defs(doc);
         let index = self.index_for_path(&doc.path);
@@ -2272,7 +2299,7 @@ impl HoverProvider for AnsiblePlugin {
                     def.line + 1
                 ));
             }
-            return Some(Hover::new(md).range(range_at(doc, start, end)));
+            return Some(Hover::new(md).range(range_at_with(doc, &starts, start, end)));
         }
         None
     }
@@ -2281,6 +2308,7 @@ impl HoverProvider for AnsiblePlugin {
 impl SemanticTokens for AnsiblePlugin {
     fn semantic_tokens(&mut self, doc: &Document) -> Vec<SemanticToken> {
         // (start, end, kind, modifiers, priority): higher priority wins on a shared range.
+        let starts = line_starts(&doc.text);
         let mut raw: Vec<(usize, usize, TokenKind, Vec<TokenModifier>, u8)> = Vec::new();
         if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
             let mut offset = 0;
@@ -2352,7 +2380,6 @@ impl SemanticTokens for AnsiblePlugin {
             };
             // Task/play keywords, module names, their parameters, and keys of
             // variable-defining modules.
-            let starts = line_starts(&doc.text);
             let keys = yaml_scan::scan_keys(&doc.text);
             let mut stack: Vec<(usize, Option<&modules::ModuleDoc>, &str)> = Vec::new();
             for key in keys.iter().take(2000) {
@@ -2437,7 +2464,7 @@ impl SemanticTokens for AnsiblePlugin {
         kept.sort_by_key(|(start, _, _, _)| *start);
         kept.into_iter()
             .map(|(start, end, kind, modifiers)| {
-                let mut token = SemanticToken::new(range_at(doc, start, end), kind);
+                let mut token = SemanticToken::new(range_at_with(doc, &starts, start, end), kind);
                 for modifier in modifiers {
                     token = token.modifier(modifier);
                 }

@@ -39,6 +39,7 @@ pub struct JinjaInfo {
 pub fn spans(text: &str) -> Vec<Span> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
+    let mut missing_closers: Vec<&str> = Vec::new();
     let mut i = 0;
     while i + 1 < bytes.len() {
         let (kind, close) = match (bytes[i], bytes[i + 1]) {
@@ -52,7 +53,18 @@ pub fn spans(text: &str) -> Vec<Span> {
         };
         let content_start = i + 2;
         let rest = &text[content_start..];
-        let (content_end, end) = match rest.find(close) {
+        let found = if missing_closers.contains(&close) {
+            None
+        } else {
+            match rest.find(close) {
+                Some(pos) => Some(pos),
+                None => {
+                    missing_closers.push(close);
+                    None
+                }
+            }
+        };
+        let (content_end, end) = match found {
             Some(pos) => (content_start + pos, content_start + pos + 2),
             None => {
                 let line_end = text[content_start..]

@@ -44,11 +44,6 @@ pub fn range(text: &str, starts: &[usize], start: usize, end: usize) -> Range {
     }
 }
 
-pub fn range_from_offsets(text: &str, start: usize, end: usize) -> Range {
-    let starts = line_starts(text);
-    range(text, &starts, start, end)
-}
-
 /// Byte offset of a UTF-16 position, clamped into the line.
 pub fn offset(text: &str, starts: &[usize], at: Position) -> usize {
     let line = at.line as usize;

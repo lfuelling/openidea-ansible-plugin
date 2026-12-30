@@ -150,7 +150,7 @@ fn fuzz_scanners_and_providers_do_not_panic() {
         let starts = line_starts(&text);
         for offset in 0..=text.len() {
             let _ = util::position(&text, &starts, offset);
-            let _ = util::range_from_offsets(&text, offset, text.len());
+            let _ = util::range(&text, &starts, offset, text.len());
         }
         let _ = util::word_at(&text, random_position(&mut rng, &text));
         let _ = util::dotted_word_at(&text, random_position(&mut rng, &text));
