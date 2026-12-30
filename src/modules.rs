@@ -1244,9 +1244,18 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
                 name: key.key.clone(),
                 ..ParamDoc::default()
             };
+            let field_indent = keys
+                .iter()
+                .skip(i + 1)
+                .take_while(|k| k.line < options_end && k.indent > option_indent)
+                .map(|k| k.indent)
+                .min();
             for field in keys.iter().skip(i + 1) {
                 if field.line >= options_end || field.indent <= option_indent {
                     break;
+                }
+                if Some(field.indent) != field_indent {
+                    continue;
                 }
                 match field.key.as_str() {
                     "description" => param.description = field.value.clone(),
@@ -1367,6 +1376,38 @@ attributes:
         assert!(doc.param("name").is_some());
         assert!(doc.param("action").is_none());
         assert!(doc.param("async").is_none());
+    }
+
+    #[test]
+    fn python_module_suboptions_do_not_overwrite_parent() {
+        let source = r#"
+DOCUMENTATION = r'''
+module: widget
+short_description: Manage widgets
+options:
+  config:
+    description: Parent config.
+    type: dict
+    suboptions:
+      enabled:
+        description: Child flag.
+        type: bool
+        required: true
+        default: false
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        let config = doc.param("config").unwrap();
+        assert_eq!(config.description, "Parent config.");
+        assert_eq!(config.ty, "dict");
+        assert!(!config.required);
+        assert!(config.default.is_none());
     }
 
     #[test]
