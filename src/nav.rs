@@ -446,25 +446,49 @@ pub fn resolve_file_ref(
         .then_some(candidate)
 }
 
+fn is_data_mapping_key(name: &str) -> bool {
+    matches!(
+        name,
+        "vars"
+            | "vars_files"
+            | "vars_prompt"
+            | "environment"
+            | "args"
+            | "loop_control"
+            | "module_defaults"
+            | "defaults"
+    )
+}
+
 pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
     let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
-    let mut stack: Vec<(usize, Option<String>)> = Vec::new();
+    let mut stack: Vec<(usize, Option<String>, String)> = Vec::new();
     let mut out = Vec::new();
     for key in &keys {
         let indent = key.key_start.saturating_sub(starts[key.line]);
         while stack
             .last()
-            .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
+            .is_some_and(|(parent_indent, _, _)| indent <= *parent_indent)
         {
             stack.pop();
         }
-        let enclosing = stack.iter().rev().find_map(|(_, module)| module.as_deref());
+        let in_data_mapping = stack
+            .iter()
+            .any(|(_, module, name)| module.is_none() && is_data_mapping_key(name));
+        let enclosing = stack
+            .iter()
+            .rev()
+            .find_map(|(_, module, _)| module.as_deref());
         let file_argument = key.key == "file" && enclosing.is_some();
-        let module_name = registry
-            .find(&key.key)
-            .map(|module| module.name.as_str())
-            .or_else(|| (key.key == "script").then_some("script"));
+        let module_name = if in_data_mapping {
+            None
+        } else {
+            registry
+                .find(&key.key)
+                .map(|module| module.name.as_str())
+                .or_else(|| (key.key == "script").then_some("script"))
+        };
         if !file_argument
             && let Some(short) = module_name
         {
@@ -486,7 +510,7 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
                     kind,
                 });
             }
-            stack.push((indent, Some(short.to_string())));
+            stack.push((indent, Some(short.to_string()), key.key.clone()));
         } else {
             if key.key == "vars_files" {
                 for (value, start, end) in key_values(text, key) {
@@ -540,7 +564,7 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
                     kind,
                 });
             }
-            stack.push((indent, None));
+            stack.push((indent, None, key.key.clone()));
         }
     }
     out
@@ -779,6 +803,12 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "deploy.sh");
         assert_eq!(refs[0].kind, FileRefKind::Script);
+        let refs = file_refs("vars:\n  copy:\n    src: something\n", &registry);
+        assert!(refs.is_empty());
+        let calls = module_call_keys_with("vars:\n  config:\n    copy: {}\n", |name| {
+            registry.find(name).is_some()
+        });
+        assert!(calls.is_empty());
     }
 
     #[test]
@@ -1032,21 +1062,7 @@ pub fn module_call_keys_with(
         let inside_module = stack.iter().rev().any(|(_, is_module, _)| *is_module);
         let in_data_mapping = stack
             .iter()
-            .rev()
-            .find_map(|(_, is_module, name)| (!*is_module).then_some(*name))
-            .is_some_and(|name| {
-                matches!(
-                    name,
-                    "vars"
-                        | "vars_files"
-                        | "vars_prompt"
-                        | "environment"
-                        | "args"
-                        | "loop_control"
-                        | "module_defaults"
-                        | "defaults"
-                )
-            });
+            .any(|(_, is_module, name)| !*is_module && is_data_mapping_key(name));
         let is_module = !inside_module && !in_data_mapping && is_module_name(&key.key);
         if is_module {
             out.push(key.clone());
