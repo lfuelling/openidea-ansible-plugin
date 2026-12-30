@@ -846,6 +846,34 @@ fn escape_markdown_text(text: &str) -> String {
     out
 }
 
+fn safe_doc_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '\\' => out.push_str("%5C"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '"' => out.push_str("%22"),
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
 fn inline_code(text: &str) -> String {
     let max_run = text
         .split(|ch| ch != '`')
@@ -891,11 +919,18 @@ fn clean_ansible_text(text: &str) -> String {
                 'V' | 'U' => out.push_str(&escape_markdown_text(inner)),
                 'L' => {
                     if let Some((label, url)) = inner.split_once(',') {
-                        out.push_str(&format!(
-                            "[{}]({})",
-                            escape_markdown_text(label.trim()),
-                            url.trim()
-                        ));
+                        let label = escape_markdown_text(label.trim());
+                        if let Some(url) = safe_doc_url(url) {
+                            out.push_str(&format!("[{label}]({url})"));
+                        } else {
+                            out.push_str(&label);
+                            if !url.trim().is_empty() {
+                                out.push_str(&format!(
+                                    " ({})",
+                                    escape_markdown_text(url.trim())
+                                ));
+                            }
+                        }
                     } else {
                         out.push_str(&escape_markdown_text(inner));
                     }
@@ -1704,6 +1739,17 @@ options:
         let note = doc.param("note").unwrap();
         assert!(note.description.contains("First line."));
         assert!(note.description.contains("Second line."));
+    }
+
+    #[test]
+    fn module_doc_links_only_allow_http_and_https() {
+        let cleaned = clean_ansible_text(
+            "L(local,file:///etc/passwd) L(web,https://example.com/a-b) L(js,javascript:alert(1))",
+        );
+        assert!(!cleaned.contains("](file:"));
+        assert!(!cleaned.contains("](javascript:"));
+        assert!(cleaned.contains("local (file:///etc/passwd)"));
+        assert!(cleaned.contains("[web](https://example.com/a-b)"));
     }
 
     #[test]
