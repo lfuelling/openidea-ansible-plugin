@@ -109,7 +109,10 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
                     break;
                 }
             } else if b == b':'
-                && (i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
+                && (i + 1 == bytes.len()
+                    || bytes[i + 1] == b' '
+                    || bytes[i + 1] == b'\t'
+                    || bytes[i + 1] == b'\r')
             {
                 break;
             }
@@ -563,6 +566,20 @@ mod tests {
         );
         let a = &keys[2];
         assert_eq!(&text[a.key_start..a.key_end], "a");
+    }
+
+    #[test]
+    fn crlf_empty_value_keys_are_scanned() {
+        let keys = scan_keys("vars:\r\n  a: 1\r\n");
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["vars", "a"]
+        );
+        let defs = definitions("vars:\r\n  a: 1\r\n", "/p/site.yml");
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["a"]
+        );
     }
 
     #[test]
