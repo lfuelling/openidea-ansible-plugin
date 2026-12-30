@@ -2676,21 +2676,7 @@ impl SemanticTokens for AnsiblePlugin {
                 let enclosing = stack.iter().rev().find_map(|(_, module, _)| *module);
                 let in_data_mapping = stack
                     .iter()
-                    .rev()
-                    .find_map(|(_, module, name)| module.is_none().then_some(*name))
-                    .is_some_and(|name| {
-                        matches!(
-                            name,
-                            "vars"
-                                | "vars_files"
-                                | "vars_prompt"
-                                | "environment"
-                                | "args"
-                                | "loop_control"
-                                | "module_defaults"
-                                | "defaults"
-                        )
-                    });
+                    .any(|(_, module, name)| module.is_none() && is_data_mapping_key(name));
                 let mut module_here = None;
                 if let Some(module) = enclosing {
                     if module.name == "set_fact" {
@@ -3050,21 +3036,7 @@ impl SyntaxDecorations for AnsiblePlugin {
             let inside_module = stack.iter().rev().any(|(_, is_module, _)| *is_module);
             let in_data_mapping = stack
                 .iter()
-                .rev()
-                .find_map(|(_, is_module, name)| (!*is_module).then_some(*name))
-                .is_some_and(|name| {
-                    matches!(
-                        name,
-                        "vars"
-                            | "vars_files"
-                            | "vars_prompt"
-                            | "environment"
-                            | "args"
-                            | "loop_control"
-                            | "module_defaults"
-                            | "defaults"
-                    )
-                });
+                .any(|(_, is_module, name)| !*is_module && is_data_mapping_key(name));
             let known_module = self.module_known(&key.key, registry);
             let fqcn = is_module_fqcn(&key.key);
             let is_module = !inside_module && !in_data_mapping && (known_module || fqcn);
@@ -3885,6 +3857,43 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("community.general.ufw"))
         );
+    }
+
+    #[test]
+    fn nested_data_mapping_keys_are_not_modules() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        let text = "- hosts: all\n  vars:\n    config:\n      copy:\n        dest: /tmp/x\n";
+        mock.add_file("/p/site.yml", text);
+        let mut plugin = AnsiblePlugin::default();
+        let request = SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/p/site.yml".into(),
+                language: "yaml".into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        assert!(
+            SyntaxDecorations::syntax_decorations(&mut plugin, &request).is_empty()
+        );
+        let doc = editor(text);
+        let tokens = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let starts = line_starts(text);
+        let kind_at = |line: u32, character: u32| {
+            let offset = util::offset(&doc.text, &starts, Position::new(line, character));
+            tokens
+                .iter()
+                .find(|t| {
+                    let start = util::offset(&doc.text, &starts, t.range.start);
+                    let end = util::offset(&doc.text, &starts, t.range.end);
+                    start <= offset && offset < end
+                })
+                .map(|t| t.kind)
+        };
+        assert_ne!(kind_at(4, 8), Some(TokenKind::Property));
     }
 
     #[test]
