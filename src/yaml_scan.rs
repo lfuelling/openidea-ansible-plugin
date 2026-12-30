@@ -239,25 +239,61 @@ fn inline_keys(
     let base = line_offset + value_start + open;
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
+    let mut escaped = false;
     let mut entry_start = 0usize;
     let bytes = segment.as_bytes();
     let mut entries: Vec<(usize, usize)> = Vec::new();
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(q) = quote {
-            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+            if q == b'"' {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
                 quote = None;
             }
+            i += 1;
             continue;
         }
         match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                escaped = false;
+                i += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
             b',' if depth == 0 => {
                 entries.push((entry_start, i));
                 entry_start = i + 1;
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
     }
     if entry_start < segment.len() {
@@ -860,5 +896,16 @@ mod tests {
         assert_eq!(&text[keys[1].key_start..keys[1].key_end], "a:b");
         assert_eq!(keys[2].key, "c");
         assert_eq!(&text[keys[2].key_start..keys[2].key_end], "c");
+
+        let keys = scan_keys(r#"vars: {a: "x\\", b: 2}"#);
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["vars", "a", "b"]
+        );
+        let keys = scan_keys("vars: {a: 'it''s', b: 2}\n");
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["vars", "a", "b"]
+        );
     }
 }
