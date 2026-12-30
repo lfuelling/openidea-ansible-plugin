@@ -2614,11 +2614,41 @@ fn yaml_template_ranges(text: &str, spans: &[jinja::Span]) -> Vec<(usize, usize)
     let mut block_start: Option<usize> = None;
     let mut block_end = 0usize;
     let flush = |start: usize, end: usize, ranges: &mut Vec<(usize, usize)>| {
-        if end > start
-            && !text[start..end].trim().is_empty()
-            && yaml_flow_balanced(&text[start..end])
-        {
-            ranges.push((start, end));
+        if end <= start {
+            return;
+        }
+        let block = &text[start..end];
+        let mut first_content: Option<(usize, usize)> = None;
+        let mut first_root: Option<usize> = None;
+        let mut cursor = start;
+        for line in block.split('\n') {
+            let code = util::strip_comment(line);
+            if !code.trim().is_empty() {
+                let indent = code.len() - code.trim_start().len();
+                if first_content.is_none() {
+                    first_content = Some((cursor, indent));
+                }
+                if indent == 0 {
+                    first_root = Some(cursor);
+                    break;
+                }
+            }
+            cursor += line.len() + 1;
+        }
+        let Some((_, indent)) = first_content else {
+            return;
+        };
+        let range_start = if indent == 0 {
+            start
+        } else {
+            let Some(root) = first_root else {
+                return;
+            };
+            root
+        };
+        let slice = &text[range_start..end];
+        if !slice.trim().is_empty() && yaml_flow_balanced(slice) {
+            ranges.push((range_start, end));
         }
     };
     for (index, line) in lines.iter().enumerate() {
@@ -4822,6 +4852,26 @@ mod tests {
         assert!(!slices.iter().any(|slice| slice.contains("labels:")));
         assert!(!slices.iter().any(|slice| slice.trim_start().starts_with(']')));
         assert!(slices.iter().all(|slice| yaml_flow_balanced(slice)));
+
+        let text = "cache:\n  host: {{ cache_host }}\n  port: 80\n  # comment\ncontainer:\n  enabled: true\n";
+        let doc = Document {
+            path: "/p/templates/home.yml.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let injections = Injections::injections(&mut plugin, &doc);
+        let starts = line_starts(text);
+        let slices: Vec<String> = injections
+            .iter()
+            .map(|injection| {
+                let start = util::offset(text, &starts, injection.range.start);
+                let end = util::offset(text, &starts, injection.range.end);
+                text[start..end].to_string()
+            })
+            .collect();
+        assert!(slices.iter().any(|slice| slice.starts_with("container:")));
+        assert!(!slices.iter().any(|slice| slice.contains("  port: 80")));
     }
 
     #[test]
