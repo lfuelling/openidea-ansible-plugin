@@ -896,6 +896,8 @@ fn clean_ansible_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     let mut prev: Option<char> = None;
+    let mut next_close: Option<usize> = None;
+    let mut no_more_closers = false;
     while i < text.len() {
         let rest = &text[i..];
         let marker = rest.chars().next().filter(|ch| {
@@ -909,45 +911,53 @@ fn clean_ansible_text(text: &str) -> String {
         if let Some(marker) = marker
             && at_boundary
             && rest[marker.len_utf8()..].starts_with('(')
-            && let Some(close) = rest[marker.len_utf8() + 1..].find(')')
         {
-            let inner = &rest[marker.len_utf8() + 1..marker.len_utf8() + 1 + close];
-            match marker {
-                'M' | 'C' => out.push_str(&inline_code(inner)),
-                'I' => out.push_str(&format!("*{}*", escape_markdown_text(inner))),
-                'B' => out.push_str(&format!("**{}**", escape_markdown_text(inner))),
-                'V' | 'U' => out.push_str(&escape_markdown_text(inner)),
-                'L' => {
-                    if let Some((label, url)) = inner.split_once(',') {
-                        let label = escape_markdown_text(label.trim());
-                        if let Some(url) = safe_doc_url(url) {
-                            out.push_str(&format!("[{label}]({url})"));
-                        } else {
-                            out.push_str(&label);
-                            if !url.trim().is_empty() {
-                                out.push_str(&format!(
-                                    " ({})",
-                                    escape_markdown_text(url.trim())
-                                ));
-                            }
-                        }
-                    } else {
-                        out.push_str(&escape_markdown_text(inner));
-                    }
+            let inner_start = i + marker.len_utf8() + 1;
+            if !no_more_closers && next_close.is_none_or(|pos| pos < inner_start) {
+                next_close = text[inner_start..].find(')').map(|pos| inner_start + pos);
+                if next_close.is_none() {
+                    no_more_closers = true;
                 }
-                'P' => {
-                    let word = inner.split('#').next().unwrap_or(inner).trim();
-                    out.push_str(&inline_code(word));
-                }
-                'R' => {
-                    let word = inner.split(',').next().unwrap_or(inner).trim();
-                    out.push_str(&inline_code(word));
-                }
-                _ => out.push_str(&escape_markdown_text(inner)),
             }
-            i += marker.len_utf8() + 1 + close + 1;
-            prev = Some(')');
-            continue;
+            if let Some(close) = next_close.filter(|&pos| pos >= inner_start) {
+                let inner = &text[inner_start..close];
+                match marker {
+                    'M' | 'C' => out.push_str(&inline_code(inner)),
+                    'I' => out.push_str(&format!("*{}*", escape_markdown_text(inner))),
+                    'B' => out.push_str(&format!("**{}**", escape_markdown_text(inner))),
+                    'V' | 'U' => out.push_str(&escape_markdown_text(inner)),
+                    'L' => {
+                        if let Some((label, url)) = inner.split_once(',') {
+                            let label = escape_markdown_text(label.trim());
+                            if let Some(url) = safe_doc_url(url) {
+                                out.push_str(&format!("[{label}]({url})"));
+                            } else {
+                                out.push_str(&label);
+                                if !url.trim().is_empty() {
+                                    out.push_str(&format!(
+                                        " ({})",
+                                        escape_markdown_text(url.trim())
+                                    ));
+                                }
+                            }
+                        } else {
+                            out.push_str(&escape_markdown_text(inner));
+                        }
+                    }
+                    'P' => {
+                        let word = inner.split('#').next().unwrap_or(inner).trim();
+                        out.push_str(&inline_code(word));
+                    }
+                    'R' => {
+                        let word = inner.split(',').next().unwrap_or(inner).trim();
+                        out.push_str(&inline_code(word));
+                    }
+                    _ => out.push_str(&escape_markdown_text(inner)),
+                }
+                i = close + 1;
+                prev = Some(')');
+                continue;
+            }
         }
         let ch = rest.chars().next().unwrap();
         push_escaped_markdown(&mut out, ch);
@@ -1836,6 +1846,14 @@ options:
         assert!(!cleaned.contains("](javascript:"));
         assert!(cleaned.contains("local (file:///etc/passwd)"));
         assert!(cleaned.contains("[web](https://example.com/a-b)"));
+    }
+
+    #[test]
+    fn unmatched_ansible_markup_is_scanned_linearly() {
+        let input = "M(".repeat(50_000);
+        assert_eq!(clean_ansible_text(&input), input);
+        let text = "M(copy) then M(unclosed";
+        assert_eq!(clean_ansible_text(text), "`copy` then M(unclosed");
     }
 
     #[test]
