@@ -214,20 +214,30 @@ pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<Handle
     if handlers_file {
         ranges.push((0, lines.len()));
     } else {
+        let mut stack: Vec<(usize, &str)> = Vec::new();
         for key in &keys {
-            if key.key != "handlers" {
-                continue;
-            }
             let key_col = key.key_start.saturating_sub(starts[key.line]);
-            let end = keys
+            while stack
+                .last()
+                .is_some_and(|(parent_indent, _)| key_col <= *parent_indent)
+            {
+                stack.pop();
+            }
+            let in_data_mapping = stack
                 .iter()
-                .find(|k| {
-                    k.line > key.line
-                        && k.key_start.saturating_sub(starts[k.line]) <= key_col
-                })
-                .map(|k| k.line)
-                .unwrap_or(lines.len());
-            ranges.push((key.line + 1, end));
+                .any(|(_, name)| is_data_mapping_key(name));
+            if key.key == "handlers" && !in_data_mapping {
+                let end = keys
+                    .iter()
+                    .find(|k| {
+                        k.line > key.line
+                            && k.key_start.saturating_sub(starts[k.line]) <= key_col
+                    })
+                    .map(|k| k.line)
+                    .unwrap_or(lines.len());
+                ranges.push((key.line + 1, end));
+            }
+            stack.push((key_col, key.key.as_str()));
         }
     }
     let mut out = Vec::new();
@@ -1010,6 +1020,12 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn handlers_inside_variable_data_are_not_parsed() {
+        let text = "- hosts: all\n  vars:\n    handlers:\n      - name: fake\n";
+        assert!(parse_handlers(text, "/p/site.yml", false).is_empty());
     }
 
     #[test]
