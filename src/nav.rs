@@ -476,10 +476,7 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
         let in_data_mapping = stack
             .iter()
             .any(|(_, module, name)| module.is_none() && is_data_mapping_key(name));
-        let enclosing = stack
-            .iter()
-            .rev()
-            .find_map(|(_, module, _)| module.as_deref());
+        let enclosing = stack.last().and_then(|(_, module, _)| module.as_deref());
         let file_argument = key.key == "file" && enclosing.is_some();
         let module_name = if in_data_mapping {
             None
@@ -809,6 +806,12 @@ mod tests {
             registry.find(name).is_some()
         });
         assert!(calls.is_empty());
+        let refs = file_refs(
+            "template:\n  extra:\n    src: nested.j2\n  src: real.j2\n",
+            &registry,
+        );
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].value, "real.j2");
     }
 
     #[test]
