@@ -1186,6 +1186,77 @@ pub fn python_documentation(text: &str) -> Option<String> {
     None
 }
 
+fn yaml_field_text(text: &str, key: &yaml_scan::KeyLine) -> String {
+    if key.value.starts_with('|') || key.value.starts_with('>') {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut parts = Vec::new();
+        for line in lines.iter().skip(key.line + 1) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent <= key.indent {
+                break;
+            }
+            parts.push(line.trim().to_string());
+        }
+        return parts.join(if key.value.starts_with('>') { " " } else { "\n" });
+    }
+    if !key.value.is_empty() {
+        return key.value.clone();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut items = Vec::new();
+    for line in lines.iter().skip(key.line + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= key.indent {
+            break;
+        }
+        if let Some(item) = line.trim_start().strip_prefix("- ") {
+            let item = item.trim();
+            if !item.is_empty() {
+                items.push(item.to_string());
+            }
+        }
+    }
+    items.join("\n\n")
+}
+
+fn yaml_field_list(text: &str, key: &yaml_scan::KeyLine) -> Vec<String> {
+    if key.value.starts_with('[') {
+        return key
+            .value
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|c| c.trim().trim_matches(['\'', '"']).to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut items = Vec::new();
+    for line in lines.iter().skip(key.line + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= key.indent {
+            break;
+        }
+        if let Some(item) = line.trim_start().strip_prefix("- ") {
+            let item = item.trim().trim_matches(['\'', '"']);
+            if !item.is_empty() {
+                items.push(item.to_string());
+            }
+        }
+    }
+    items
+}
+
 fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Option<ModuleDoc> {
     let doc = python_documentation(text)?;
     let stem = path
@@ -1204,12 +1275,12 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
     let summary = keys
         .iter()
         .find(|k| k.indent == top && k.key == "short_description")
-        .map(|k| k.value.clone())
+        .map(|k| yaml_field_text(&doc, k))
         .unwrap_or_default();
     let description = keys
         .iter()
         .find(|k| k.indent == top && k.key == "description")
-        .map(|k| k.value.clone())
+        .map(|k| yaml_field_text(&doc, k))
         .unwrap_or_default();
     let fqcn = match fqcn_base {
         Some(base) => format!("{base}.{name}"),
@@ -1258,28 +1329,19 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
                     continue;
                 }
                 match field.key.as_str() {
-                    "description" => param.description = field.value.clone(),
+                    "description" => param.description = yaml_field_text(&doc, field),
                     "required" => {
                         param.required = field.value.eq_ignore_ascii_case("true")
                             || field.value.eq_ignore_ascii_case("yes")
                     }
                     "type" => param.ty = field.value.clone(),
                     "default" => {
-                        if !field.value.is_empty() {
-                            param.default = Some(field.value.clone());
+                        let value = yaml_field_text(&doc, field);
+                        if !value.is_empty() {
+                            param.default = Some(value);
                         }
                     }
-                    "choices" => {
-                        if field.value.starts_with('[') {
-                            param.choices = field
-                                .value
-                                .trim_matches(['[', ']'])
-                                .split(',')
-                                .map(|c| c.trim().trim_matches(['\'', '"']).to_string())
-                                .filter(|c| !c.is_empty())
-                                .collect();
-                        }
-                    }
+                    "choices" => param.choices = yaml_field_list(&doc, field),
                     _ => {}
                 }
             }
@@ -1408,6 +1470,46 @@ options:
         assert_eq!(config.ty, "dict");
         assert!(!config.required);
         assert!(config.default.is_none());
+    }
+
+    #[test]
+    fn python_module_reads_block_list_and_scalar_descriptions() {
+        let source = r#"
+DOCUMENTATION = r'''
+module: widget
+short_description: Manage widgets
+description:
+  - Creates widgets.
+  - Removes widgets.
+options:
+  state:
+    description:
+      - Desired state.
+    choices:
+      - present
+      - absent
+    type: str
+  note:
+    description: |
+      First line.
+      Second line.
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        assert!(doc.description.contains("Creates widgets."));
+        assert!(doc.description.contains("Removes widgets."));
+        let state = doc.param("state").unwrap();
+        assert_eq!(state.description, "Desired state.");
+        assert_eq!(state.choices, vec!["present", "absent"]);
+        let note = doc.param("note").unwrap();
+        assert!(note.description.contains("First line."));
+        assert!(note.description.contains("Second line."));
     }
 
     #[test]
