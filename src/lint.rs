@@ -43,8 +43,13 @@ pub fn parse_json(output: &str) -> Option<Vec<LintIssue>> {
             .get("lineno")
             .or_else(|| item.get("line"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(1) as u32;
-        let column = item.get("column").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            .unwrap_or(1)
+            .min(u32::MAX as u64) as u32;
+        let column = item
+            .get("column")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .min(u32::MAX as u64) as u32;
         let rule = item
             .get("check_name")
             .or_else(|| item.get("rule"))

@@ -165,6 +165,29 @@ fn default_range() -> Range {
     Range::new(Position::new(0, 0), Position::new(0, 0))
 }
 
+fn lint_diagnostic_range(text: Option<&str>, line: u32, column: u32) -> Range {
+    let Some(text) = text else {
+        let start = Position::new(line.saturating_sub(1), column.saturating_sub(1));
+        return Range::new(start, Position::new(start.line, start.character + 1));
+    };
+    let starts = line_starts(text);
+    let last_line = starts.len().saturating_sub(1) as u32;
+    let line_index = line.saturating_sub(1).min(last_line);
+    let line_start = starts.get(line_index as usize).copied().unwrap_or(0);
+    let line_end = starts
+        .get(line_index as usize + 1)
+        .map(|next| next.saturating_sub(1).max(line_start))
+        .unwrap_or(text.len());
+    let content = text[line_start..line_end].trim_end_matches('\r');
+    let utf16_len = content.encode_utf16().count() as u32;
+    let start_char = column.saturating_sub(1).min(utf16_len);
+    let end_char = (start_char + 1).min(utf16_len);
+    Range::new(
+        Position::new(line_index, start_char),
+        Position::new(line_index, end_char),
+    )
+}
+
 fn local_def(
     name: &str,
     path: &str,
@@ -1204,6 +1227,7 @@ impl AnsiblePlugin {
             }
         };
         let mut grouped: HashMap<String, Vec<Diagnostic>> = HashMap::new();
+        let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
         for issue in &issues {
             let Some(file) = &issue.file else { continue };
             let path = if file.starts_with('/') {
@@ -1211,8 +1235,11 @@ impl AnsiblePlugin {
             } else {
                 util::join(&root, file)
             };
-            let start = Position::new(issue.line.saturating_sub(1), issue.column.saturating_sub(1));
-            let range = Range::new(start, Position::new(start.line, start.character + 1));
+            let text = file_cache
+                .entry(path.clone())
+                .or_insert_with(|| project.read_file(&path).ok())
+                .as_deref();
+            let range = lint_diagnostic_range(text, issue.line, issue.column);
             let mut diagnostic = Diagnostic::new(range, issue.severity, issue.message.clone())
                 .code(issue.rule.clone());
             diagnostic.source = Some("ansible-lint".into());
@@ -3998,6 +4025,16 @@ mod tests {
         assert!(mock.diagnostics().get("/p/site.yml").is_none_or(|d| d.is_empty()));
         let err = plugin.run_command("ansible.lint", &ctx, None).unwrap_err();
         assert!(err.to_string().contains("config error"));
+    }
+
+    #[test]
+    fn lint_diagnostic_ranges_are_clamped_to_line_bounds() {
+        let range = lint_diagnostic_range(Some("short\n"), 1, 99);
+        assert_eq!(range.start, Position::new(0, 5));
+        assert_eq!(range.end, Position::new(0, 5));
+        let range = lint_diagnostic_range(Some("abc\n"), 99, 2);
+        assert_eq!(range.start, Position::new(1, 0));
+        assert_eq!(range.end, Position::new(1, 0));
     }
 
     #[test]
