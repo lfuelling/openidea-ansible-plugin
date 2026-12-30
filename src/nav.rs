@@ -691,6 +691,150 @@ fn parse_ini_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     out
 }
 
+fn json_key_positions(text: &str) -> Vec<(String, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        if i <= start + 1 {
+            continue;
+        }
+        let raw = &text[start..i];
+        let key = serde_json::from_str::<String>(raw).unwrap_or_default();
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            out.push((key, start + 1, i - 1));
+        }
+    }
+    out
+}
+
+fn push_json_inventory_symbol(
+    out: &mut Vec<InventorySymbol>,
+    positions: &mut std::collections::HashMap<String, std::collections::VecDeque<(usize, usize)>>,
+    text: &str,
+    starts: &[usize],
+    path: &str,
+    kind: InventoryKind,
+    name: &str,
+) {
+    let (start, end) = positions
+        .get_mut(name)
+        .and_then(|queue| queue.pop_front())
+        .unwrap_or((0, 0));
+    let pos = util::position(text, starts, start);
+    let end_pos = util::position(text, starts, end);
+    out.push(InventorySymbol {
+        kind,
+        name: name.to_string(),
+        path: path.to_string(),
+        line: pos.line as usize,
+        column: pos.character,
+        end_column: end_pos.character,
+    });
+}
+
+fn collect_json_inventory_group(
+    name: &str,
+    value: &serde_json::Value,
+    out: &mut Vec<InventorySymbol>,
+    positions: &mut std::collections::HashMap<String, std::collections::VecDeque<(usize, usize)>>,
+    text: &str,
+    starts: &[usize],
+    path: &str,
+) {
+    push_json_inventory_symbol(
+        out,
+        positions,
+        text,
+        starts,
+        path,
+        InventoryKind::Group,
+        name,
+    );
+    let Some(group) = value.as_object() else {
+        return;
+    };
+    if let Some(hosts) = group.get("hosts").and_then(|v| v.as_object()) {
+        for host in hosts.keys() {
+            push_json_inventory_symbol(
+                out,
+                positions,
+                text,
+                starts,
+                path,
+                InventoryKind::Host,
+                host,
+            );
+        }
+    }
+    if let Some(children) = group.get("children").and_then(|v| v.as_object()) {
+        for (child, value) in children {
+            collect_json_inventory_group(
+                child,
+                value,
+                out,
+                positions,
+                text,
+                starts,
+                path,
+            );
+        }
+    }
+}
+
+fn parse_json_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str(text) else {
+        return Vec::new();
+    };
+    let starts = util::line_starts(text);
+    let mut positions: std::collections::HashMap<String, std::collections::VecDeque<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for (key, start, end) in json_key_positions(text) {
+        positions.entry(key).or_default().push_back((start, end));
+    }
+    let mut out = Vec::new();
+    for (name, value) in &root {
+        collect_json_inventory_group(
+            name,
+            value,
+            &mut out,
+            &mut positions,
+            text,
+            &starts,
+            path,
+        );
+    }
+    out
+}
+
 fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
@@ -738,7 +882,9 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
 
 pub fn parse_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with(".json") {
+    if lower.ends_with(".json") {
+        parse_json_inventory(text, path)
+    } else if lower.ends_with(".yml") || lower.ends_with(".yaml") {
         parse_yaml_inventory(text, path)
     } else {
         parse_ini_inventory(text, path)
@@ -853,6 +999,26 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn json_inventory_is_parsed_structurally() {
+        let text = r#"{
+  "all": {
+    "hosts": {"web1": null},
+    "children": {"web": {"hosts": {"web2": null}}}
+  }
+}"#;
+        let symbols = parse_inventory(text, "/p/inventory.json");
+        let names: Vec<_> = symbols
+            .iter()
+            .map(|symbol| (symbol.kind, symbol.name.as_str()))
+            .collect();
+        assert!(names.contains(&(InventoryKind::Group, "all")));
+        assert!(names.contains(&(InventoryKind::Group, "web")));
+        assert!(names.contains(&(InventoryKind::Host, "web1")));
+        assert!(names.contains(&(InventoryKind::Host, "web2")));
+        assert!(!names.iter().any(|(_, name)| name.contains("{\"all")));
     }
 
     #[test]
