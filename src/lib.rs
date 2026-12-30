@@ -1502,7 +1502,7 @@ impl Plugin for AnsiblePlugin {
                     .or_else(|| host::project_of(path))
                     .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
                 let root = project.root()?;
-                let candidate = if path.starts_with('/') {
+                let candidate = if nav::is_absolute_path(path) {
                     nav::normalize_path(path)
                 } else {
                     nav::normalize_path(&format!("{}/{}", root.trim_end_matches('/'), path))
@@ -3314,6 +3314,7 @@ mod tests {
         let ctx = mock.invocation();
         assert!(plugin.run_command("ansible.open-path", &ctx, Some("/etc/passwd")).is_err());
         assert!(plugin.run_command("ansible.open-path", &ctx, Some("../outside")).is_err());
+        assert!(plugin.run_command("ansible.open-path", &ctx, Some(r"C:\p\ok.yml")).is_err());
         assert!(plugin.run_command("ansible.open-path", &ctx, Some("/p/ok.yml")).is_ok());
     }
 
