@@ -775,6 +775,7 @@ pub struct AnsiblePlugin {
     pending_vault: Option<PendingVault>,
     vault_passwords: HashMap<String, String>,
     doc_cache: HashMap<String, modules::ModuleDoc>,
+    lint_paths: HashSet<String>,
 }
 
 impl AnsiblePlugin {
@@ -1190,7 +1191,18 @@ impl AnsiblePlugin {
             args.push(util::display_path(&root, target));
         }
         let output = project.run_process(&executable, &args, None)?;
-        let issues = lint::parse(&output.stdout);
+        let issues = match lint::parse_json(&output.stdout) {
+            Some(issues) => issues,
+            None if output.status == Some(0) => lint::parse(&output.stdout),
+            None => {
+                let detail = if output.stderr.trim().is_empty() {
+                    format!("ansible-lint failed (status {:?})", output.status)
+                } else {
+                    output.stderr.trim().to_string()
+                };
+                return Err(Error::Failed(detail));
+            }
+        };
         let mut grouped: HashMap<String, Vec<Diagnostic>> = HashMap::new();
         for issue in &issues {
             let Some(file) = &issue.file else { continue };
@@ -1206,9 +1218,14 @@ impl AnsiblePlugin {
             diagnostic.source = Some("ansible-lint".into());
             grouped.entry(path).or_default().push(diagnostic);
         }
+        let current_paths: HashSet<String> = grouped.keys().cloned().collect();
+        for path in self.lint_paths.difference(&current_paths) {
+            let _ = host::publish_diagnostics(path, &[]);
+        }
         for (path, diagnostics) in &grouped {
             let _ = host::publish_diagnostics(path, diagnostics);
         }
+        self.lint_paths = current_paths;
         let mut report = String::new();
         if issues.is_empty() {
             report.push_str("ansible-lint: no issues found.\n");
@@ -1236,6 +1253,20 @@ impl AnsiblePlugin {
         } else {
             format!("ansible-lint found {} issue(s)", issues.len())
         })
+    }
+
+    fn inventory_graph(project: &Project) -> Result<String, Error> {
+        let output =
+            project.run_process("ansible-inventory", &["--graph".to_string()], None)?;
+        if output.status != Some(0) {
+            let detail = if output.stderr.trim().is_empty() {
+                format!("ansible-inventory failed (status {:?})", output.status)
+            } else {
+                output.stderr.trim().to_string()
+            };
+            return Err(Error::Failed(detail));
+        }
+        Ok(output.stdout)
     }
 
     fn module_doc_text(&mut self, name: &str, project: Option<&Project>) -> Result<String, Error> {
@@ -1382,10 +1413,9 @@ impl Plugin for AnsiblePlugin {
                     .project()
                     .or_else(host::invoking_project)
                     .ok_or_else(|| Error::Invalid("not inside a project".into()))?;
-                let output =
-                    project.run_process("ansible-inventory", &["--graph".to_string()], None)?;
+                let graph = Self::inventory_graph(&project)?;
                 let _ = host::output_clear("Ansible Inventory");
-                let _ = host::output_append("Ansible Inventory", &output.stdout);
+                let _ = host::output_append("Ansible Inventory", &graph);
                 let _ = host::output_reveal("Ansible Inventory");
                 Ok(Some(
                     "inventory graph written to the Ansible Inventory panel".into(),
@@ -2790,13 +2820,11 @@ impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
                 Ok(())
             }),
             "refresh" => self.ensure_cache(&project, true),
-            "inventory" => project
-                .run_process("ansible-inventory", &["--graph".to_string()], None)
-                .map(|output| {
-                    let _ = host::output_clear("Ansible Inventory");
-                    let _ = host::output_append("Ansible Inventory", &output.stdout);
-                    let _ = host::output_reveal("Ansible Inventory");
-                }),
+            "inventory" => Self::inventory_graph(&project).map(|graph| {
+                let _ = host::output_clear("Ansible Inventory");
+                let _ = host::output_append("Ansible Inventory", &graph);
+                let _ = host::output_reveal("Ansible Inventory");
+            }),
             rest if rest == "doc" || rest.starts_with("doc ") => {
                 let name = rest.strip_prefix("doc").unwrap_or("").trim();
                 if name.is_empty() {
@@ -3913,6 +3941,37 @@ mod tests {
         let partial = mock.run_anything_suggest(&mut plugin, "ansible", "ans");
         assert!(!partial.is_empty());
         assert!(mock.run_anything_run(&mut plugin, "ansible", "ansible doc copy"));
+    }
+
+    #[test]
+    fn lint_clears_stale_diagnostics_and_reports_tool_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:ansible-lint"]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/site.yml", "- hosts: all\n");
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        mock.on_process("ansible-lint", move |_, _| {
+            let call = calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(if call == 2 { 1 } else { 2 }),
+                stdout: match call {
+                    0 => r#"[{"type":"issue","check_name":"name[play]","message":"Name it.","filename":"site.yml","lineno":1,"column":1,"severity":"major"}]"#.into(),
+                    1 => "[]".into(),
+                    _ => String::new(),
+                },
+                stderr: if call == 2 { "config error".into() } else { String::new() },
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        plugin.run_command("ansible.lint", &ctx, None).unwrap();
+        assert!(!mock.diagnostics().get("/p/site.yml").is_none_or(|d| d.is_empty()));
+        plugin.run_command("ansible.lint", &ctx, None).unwrap();
+        assert!(mock.diagnostics().get("/p/site.yml").is_none_or(|d| d.is_empty()));
+        let err = plugin.run_command("ansible.lint", &ctx, None).unwrap_err();
+        assert!(err.to_string().contains("config error"));
     }
 
     #[test]
