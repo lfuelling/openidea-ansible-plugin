@@ -707,6 +707,10 @@ fn is_injected_document(doc: &Document) -> bool {
     is_injected_path_language(&doc.path, &doc.language)
 }
 
+fn clear_missing_module_decorations(path: &str) {
+    let _ = host::set_styled_decorations(path, "ansible-missing-modules", &[]);
+}
+
 fn underlying_language(path: &str, text: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let known = [
@@ -3055,13 +3059,15 @@ impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
 impl SyntaxDecorations for AnsiblePlugin {
     fn syntax_decorations(&mut self, request: &SyntaxDecorationRequest) -> Vec<SyntaxMark> {
         let doc = &request.document;
-        if is_vault_language(&doc.language)
-            || !relevant_language(&doc.language)
-            || is_injected_path_language(&doc.path, &doc.language)
-        {
+        if is_injected_path_language(&doc.path, &doc.language) {
+            return Vec::new();
+        }
+        if is_vault_language(&doc.language) || !relevant_language(&doc.language) {
+            clear_missing_module_decorations(&doc.path);
             return Vec::new();
         }
         let Some(project) = host::project_of(&doc.path) else {
+            clear_missing_module_decorations(&doc.path);
             return Vec::new();
         };
         let text = host::open_editors()
@@ -3075,9 +3081,11 @@ impl SyntaxDecorations for AnsiblePlugin {
             })
             .or_else(|| project.read_file(&doc.path).ok());
         let Some(text) = text else {
+            clear_missing_module_decorations(&doc.path);
             return Vec::new();
         };
         if vault::is_vault(&text) {
+            clear_missing_module_decorations(&doc.path);
             return Vec::new();
         }
         let _ = self.ensure_cache(&project, false);
@@ -3585,6 +3593,44 @@ mod tests {
         );
         assert!(
             !SyntaxDecorations::syntax_decorations(&mut plugin, &request("jinja")).is_empty()
+        );
+    }
+
+    #[test]
+    fn vault_files_clear_stale_missing_module_decorations() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/site.yml", "- alpha.bravo.charlie:\n");
+        let mut plugin = AnsiblePlugin::default();
+        let request = SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/p/site.yml".into(),
+                language: "yaml".into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        assert!(!SyntaxDecorations::syntax_decorations(&mut plugin, &request).is_empty());
+        let key = (
+            "ansible-missing-modules".to_string(),
+            "/p/site.yml".to_string(),
+        );
+        assert!(
+            mock.styled_decorations()
+                .get(&key)
+                .is_some_and(|items| !items.is_empty())
+        );
+        mock.add_file(
+            "/p/site.yml",
+            "$ANSIBLE_VAULT;1.1;AES256\n00\n",
+        );
+        assert!(SyntaxDecorations::syntax_decorations(&mut plugin, &request).is_empty());
+        assert!(
+            mock.styled_decorations()
+                .get(&key)
+                .is_none_or(|items| items.is_empty())
         );
     }
 
