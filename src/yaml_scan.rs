@@ -135,22 +135,7 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
             let inner = &raw_key[1..raw_key.len() - 1];
             let lead = inner.len() - inner.trim_start().len();
             let trimmed = inner.trim();
-            let key = if quote == Some(b'\'') {
-                trimmed.replace("''", "'")
-            } else {
-                let mut out = String::with_capacity(trimmed.len());
-                let mut chars = trimmed.chars();
-                while let Some(ch) = chars.next() {
-                    if ch == '\\' {
-                        if let Some(next) = chars.next() {
-                            out.push(next);
-                        }
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                out
-            };
+            let key = unquote_yaml(trimmed, quote.unwrap_or(b'"'));
             (
                 key,
                 key_start + 1 + lead,
@@ -191,6 +176,52 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
         }
     }
     out
+}
+
+fn unquote_yaml(value: &str, quote: u8) -> String {
+    if quote == b'\'' {
+        return value.replace("''", "'");
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn find_unquoted_colon(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b':' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn inline_keys(
@@ -236,19 +267,42 @@ fn inline_keys(
         let entry = &segment[start..end];
         let trimmed = entry.trim_start_matches(|c: char| c == '{' || c.is_whitespace());
         let lead = entry.len() - trimmed.len();
-        if let Some(colon) = trimmed.find(':') {
-            let key = trimmed[..colon].trim();
-            if key.is_empty() {
+        if let Some(colon) = find_unquoted_colon(trimmed) {
+            let key_raw = trimmed[..colon].trim();
+            if key_raw.is_empty() {
                 continue;
             }
-            let key_start = base + start + lead;
+            let key_offset = base + start + lead;
+            let (key, key_start, key_end) = if key_raw.len() >= 2
+                && (key_raw.starts_with('"') || key_raw.starts_with('\''))
+                && key_raw.ends_with(key_raw.as_bytes()[0] as char)
+            {
+                let quote = key_raw.as_bytes()[0];
+                let inner = &key_raw[1..key_raw.len() - 1];
+                let inner_lead = inner.len() - inner.trim_start().len();
+                let inner_trimmed = inner.trim();
+                (
+                    unquote_yaml(inner_trimmed, quote),
+                    key_offset + 1 + inner_lead,
+                    key_offset + 1 + inner_lead + inner_trimmed.len(),
+                )
+            } else {
+                (
+                    key_raw.to_string(),
+                    key_offset,
+                    key_offset + key_raw.len(),
+                )
+            };
+            let value_part = &trimmed[colon + 1..];
+            let value_trimmed = value_part.trim();
+            let value_lead = value_part.len() - value_part.trim_start().len();
             out.push(KeyLine {
-                key: key.trim_matches(['\'', '"']).to_string(),
+                key,
                 key_start,
-                key_end: key_start + key.len(),
+                key_end,
                 indent: indent + 2,
-                value: trimmed[colon + 1..].trim().to_string(),
-                value_start: key_start + colon + 1,
+                value: value_trimmed.to_string(),
+                value_start: key_offset + colon + 1 + value_lead,
                 line: line_no,
             });
         }
@@ -701,5 +755,11 @@ mod tests {
         let keys = scan_keys("vars: {when: foo} # }\n");
         assert_eq!(keys[1].key, "when");
         assert_eq!(keys[1].value, "foo");
+        let text = "vars: {\"a:b\": 1, 'c': 2}\n";
+        let keys = scan_keys(text);
+        assert_eq!(keys[1].key, "a:b");
+        assert_eq!(&text[keys[1].key_start..keys[1].key_end], "a:b");
+        assert_eq!(keys[2].key, "c");
+        assert_eq!(&text[keys[2].key_start..keys[2].key_end], "c");
     }
 }
