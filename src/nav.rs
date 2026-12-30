@@ -892,6 +892,15 @@ fn parse_json_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
 }
 
 fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Role {
+        Group,
+        Vars,
+        Hosts,
+        Children,
+        Host,
+        Other,
+    }
     let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
     let top_indent = keys
@@ -899,7 +908,7 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
         .map(|key| key.key_start.saturating_sub(starts[key.line]))
         .min()
         .unwrap_or(0);
-    let mut stack: Vec<(usize, &str)> = Vec::new();
+    let mut stack: Vec<(usize, Role)> = Vec::new();
     let mut out = Vec::new();
     for key in &keys {
         let indent = key.key_start.saturating_sub(starts[key.line]);
@@ -909,18 +918,30 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
         {
             stack.pop();
         }
-        let parent = stack.last().map(|(_, name)| *name);
-        let in_vars = stack.iter().any(|(_, name)| *name == "vars");
-        let kind = if in_vars {
-            None
+        let parent = stack.last().map(|(_, role)| *role);
+        let in_vars = stack.iter().any(|(_, role)| *role == Role::Vars);
+        let role = if in_vars {
+            Role::Other
         } else if indent == top_indent {
-            Some(InventoryKind::Group)
-        } else if parent == Some("children") {
-            Some(InventoryKind::Group)
-        } else if parent == Some("hosts") {
-            Some(InventoryKind::Host)
+            Role::Group
+        } else if parent == Some(Role::Children) {
+            Role::Group
+        } else if parent == Some(Role::Hosts) {
+            Role::Host
+        } else if parent == Some(Role::Group) {
+            match key.key.as_str() {
+                "vars" => Role::Vars,
+                "hosts" => Role::Hosts,
+                "children" => Role::Children,
+                _ => Role::Other,
+            }
         } else {
-            None
+            Role::Other
+        };
+        let kind = match role {
+            Role::Group => Some(InventoryKind::Group),
+            Role::Host => Some(InventoryKind::Host),
+            _ => None,
         };
         if let Some(kind) = kind {
             let pos = util::position(text, &starts, key.key_start);
@@ -934,7 +955,7 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
                 end_column: end_pos.character,
             });
         }
-        stack.push((indent, key.key.as_str()));
+        stack.push((indent, role));
     }
     out
 }
@@ -1138,6 +1159,33 @@ mod tests {
         assert_eq!(
             symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec!["all"]
+        );
+    }
+
+    #[test]
+    fn yaml_inventory_distinguishes_groups_from_vars_mappings() {
+        let text = "all:\n  children:\n    vars:\n      hosts:\n        web1:\n    hosts:\n      hosts:\n        web2:\n  vars:\n    hosts:\n      fake:\n";
+        let symbols = parse_inventory(text, "/p/inventory.yml");
+        let pairs: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.kind, s.name.as_str()))
+            .collect();
+        assert!(pairs.contains(&(InventoryKind::Group, "all")));
+        assert!(pairs.contains(&(InventoryKind::Group, "vars")));
+        assert!(pairs.contains(&(InventoryKind::Group, "hosts")));
+        assert!(pairs.contains(&(InventoryKind::Host, "web1")));
+        assert!(pairs.contains(&(InventoryKind::Host, "web2")));
+        assert!(!pairs.iter().any(|(_, name)| *name == "fake"));
+        let top_level = parse_inventory("vars:\n  hosts:\n    web3:\n", "/p/inventory.yml");
+        assert!(
+            top_level
+                .iter()
+                .any(|s| s.kind == InventoryKind::Group && s.name == "vars")
+        );
+        assert!(
+            top_level
+                .iter()
+                .any(|s| s.kind == InventoryKind::Host && s.name == "web3")
         );
     }
 
