@@ -66,6 +66,26 @@ fn find_unquoted_close(text: &str, close: &str) -> Option<usize> {
     None
 }
 
+/// The matching `{% endraw %}` after a `{% raw %}` statement.
+fn find_endraw(text: &str, from: usize) -> Option<(usize, usize, usize)> {
+    let mut search = from;
+    while let Some(offset) = text[search..].find("{%") {
+        let start = search + offset;
+        let content_start = start + 2;
+        let Some(close) = text[content_start..].find("%}") else {
+            return None;
+        };
+        let content_end = content_start + close;
+        let content = text[content_start..content_end]
+            .trim_matches(|ch: char| ch == '-' || ch.is_whitespace());
+        if content == "endraw" {
+            return Some((start, content_start, content_end));
+        }
+        search = content_end + 2;
+    }
+    None
+}
+
 /// All Jinja blocks in `text`.
 pub fn spans(text: &str) -> Vec<Span> {
     let bytes = text.as_bytes();
@@ -117,6 +137,27 @@ pub fn spans(text: &str) -> Vec<Span> {
             content_end,
             kind,
         });
+        if kind == SpanKind::Statement
+            && text[content_start..content_end]
+                .trim_matches(|ch: char| ch == '-' || ch.is_whitespace())
+                == "raw"
+        {
+            if let Some((endraw_start, endraw_content_start, endraw_content_end)) =
+                find_endraw(text, end)
+            {
+                out.push(Span {
+                    start: endraw_start,
+                    end: endraw_content_end + 2,
+                    content_start: endraw_content_start,
+                    content_end: endraw_content_end,
+                    kind: SpanKind::Statement,
+                });
+                i = endraw_content_end + 2;
+            } else {
+                i = text.len();
+            }
+            continue;
+        }
         i = end.max(i + 2);
     }
     out
@@ -723,6 +764,21 @@ mod tests {
             &text[blocks[0].content_start..blocks[0].content_end],
             " '}}' "
         );
+    }
+
+    #[test]
+    fn raw_blocks_do_not_expose_jinja_inside() {
+        let text = "{% raw %}{{ x }}{% endraw %}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, SpanKind::Statement);
+        assert_eq!(blocks[1].kind, SpanKind::Statement);
+        assert!(analyze(text).refs.is_empty());
+
+        let text = "{%- raw -%}{{ x }}{%- endraw -%}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 2);
+        assert!(analyze(text).refs.is_empty());
     }
 
     #[test]
