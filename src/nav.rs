@@ -413,8 +413,12 @@ fn parent_dir(path: &str) -> &str {
 }
 
 pub(crate) fn within_project_root(root: &str, candidate: &str) -> bool {
-    let root = normalize_path(root);
-    let candidate = normalize_path(candidate);
+    let mut root = normalize_path(root);
+    let mut candidate = normalize_path(candidate);
+    if root.as_bytes().get(1) == Some(&b':') && root.as_bytes().get(2) == Some(&b'/') {
+        root.make_ascii_lowercase();
+        candidate.make_ascii_lowercase();
+    }
     if root == "/" {
         return true;
     }
@@ -1111,6 +1115,10 @@ mod tests {
         );
         assert_eq!(normalize_path(r"C:\p\..\secret"), "C:/secret");
         assert_eq!(normalize_path(r"..\..\secret"), "../../secret");
+        assert!(within_project_root(
+            r"C:\Project",
+            r"c:\project\roles\web\tasks\main.yml"
+        ));
         let inside = FileRef {
             value: "ok.yml".into(),
             start: 0,
