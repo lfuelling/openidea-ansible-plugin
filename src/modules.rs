@@ -820,13 +820,19 @@ fn json_text(value: &serde_json::Value) -> String {
 fn clean_ansible_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
+    let mut prev: Option<char> = None;
     while i < text.len() {
         let rest = &text[i..];
-        let marker = rest
-            .chars()
-            .next()
-            .filter(|ch| matches!(ch, 'M' | 'C' | 'I' | 'B' | 'V' | 'U' | 'L'));
+        let marker = rest.chars().next().filter(|ch| {
+            matches!(
+                ch,
+                'M' | 'C' | 'I' | 'B' | 'V' | 'U' | 'L' | 'P' | 'R'
+            )
+        });
+        let at_boundary =
+            prev.is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
         if let Some(marker) = marker
+            && at_boundary
             && rest[marker.len_utf8()..].starts_with('(')
             && let Some(close) = rest[marker.len_utf8() + 1..].find(')')
         {
@@ -844,14 +850,24 @@ fn clean_ansible_text(text: &str) -> String {
                         out.push_str(inner);
                     }
                 }
+                'P' => {
+                    let word = inner.split('#').next().unwrap_or(inner).trim();
+                    out.push_str(&format!("`{word}`"));
+                }
+                'R' => {
+                    let word = inner.split(',').next().unwrap_or(inner).trim();
+                    out.push_str(&format!("`{word}`"));
+                }
                 _ => out.push_str(inner),
             }
             i += marker.len_utf8() + 1 + close + 1;
+            prev = Some(')');
             continue;
         }
         let ch = rest.chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+        prev = Some(ch);
     }
     out
 }
@@ -1622,6 +1638,18 @@ options:
         assert_eq!(state.description, "Desired state.");
         assert_eq!(state.choices, vec!["present", "absent"]);
         assert_eq!(state.default.as_deref(), Some("present"));
+    }
+
+    #[test]
+    fn ansible_markup_requires_word_boundary_and_handles_p_r() {
+        let text = "CPU(s) and M(copy) and P(plugin#lookup) and R(module, ref).";
+        let cleaned = clean_ansible_text(text);
+        assert!(cleaned.contains("CPU(s)"));
+        assert!(cleaned.contains("`copy`"));
+        assert!(cleaned.contains("`plugin`"));
+        assert!(cleaned.contains("`module`"));
+        assert!(!cleaned.contains("P("));
+        assert!(!cleaned.contains("R("));
     }
 
     #[test]
