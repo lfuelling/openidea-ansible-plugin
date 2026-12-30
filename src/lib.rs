@@ -1027,6 +1027,88 @@ impl AnsiblePlugin {
                 .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
     }
 
+    /// Preloads documentation for modules used in open projects during
+    /// activation or explicit refreshes, outside the editor-provider budget.
+    fn preload_module_docs(&mut self, projects: &[Project]) {
+        let Some(installed) = self.installed_modules.clone() else {
+            return;
+        };
+        let registry = modules::ModuleRegistry::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut total_files = 0usize;
+        'projects: for project in projects.iter().take(8) {
+            let mut files = Vec::new();
+            for pattern in ["**/*.yml", "**/*.yaml"] {
+                if let Ok(found) = project.find_files(pattern, 300) {
+                    files.extend(found);
+                }
+            }
+            files.sort();
+            files.dedup();
+            for path in files {
+                if total_files >= 400 {
+                    break 'projects;
+                }
+                total_files += 1;
+                if !is_task_context(&path) {
+                    continue;
+                }
+                let Ok(text) = project.read_file(&path) else {
+                    continue;
+                };
+                if vault::is_vault(&text) {
+                    continue;
+                }
+                let calls = nav::module_call_keys_with(&text, |name| {
+                    registry.find(name).is_some()
+                        || is_module_fqcn(name)
+                        || installed.contains(&name.to_ascii_lowercase())
+                });
+                for key in calls {
+                    let resolved = if let Some(module) = registry.find(&key.key) {
+                        module.fqcn.clone()
+                    } else if installed.contains(&key.key.to_ascii_lowercase()) {
+                        key.key.clone()
+                    } else {
+                        continue;
+                    };
+                    let lower = resolved.to_ascii_lowercase();
+                    if seen.insert(lower.clone()) && !self.doc_cache.contains_key(&lower) {
+                        names.push(resolved);
+                        if names.len() >= 30 {
+                            break 'projects;
+                        }
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let Some(project) = projects.first() else {
+            return;
+        };
+        let mut args = vec!["-j".to_string()];
+        args.extend(names);
+        let Ok(output) = project.run_process("ansible-doc", &args, None) else {
+            return;
+        };
+        if output.status != Some(0) {
+            return;
+        }
+        let Ok(serde_json::Value::Object(entries)) =
+            serde_json::from_str::<serde_json::Value>(&output.stdout)
+        else {
+            return;
+        };
+        for (name, _) in entries {
+            if let Some(doc) = modules::ModuleDoc::from_ansible_doc_json(&name, &output.stdout) {
+                self.cache_module_doc(&name, doc);
+            }
+        }
+    }
+
     fn module_doc_for_key(
         &mut self,
         key: &str,
@@ -1542,6 +1624,133 @@ impl AnsiblePlugin {
                 ))
             })
     }
+
+    fn module_parameter_diagnostics(
+        &mut self,
+        doc: &Document,
+        project: Option<&Project>,
+    ) -> Vec<Diagnostic> {
+        if !is_task_context(&doc.path) {
+            return Vec::new();
+        }
+        let keys = yaml_scan::scan_keys(&doc.text);
+        let module_calls = {
+            let builtins;
+            let registry = match self.cache.as_ref() {
+                Some(cache) => &cache.modules,
+                None => {
+                    builtins = modules::ModuleRegistry::new();
+                    &builtins
+                }
+            };
+            let installed = self.installed_modules.as_ref();
+            nav::module_call_keys_with(&doc.text, |name| {
+                registry.find(name).is_some()
+                    || installed
+                        .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
+            })
+        };
+        let starts = line_starts(&doc.text);
+        let mut out = Vec::new();
+        for module_key in module_calls {
+            if out.len() >= 100 {
+                break;
+            }
+            let Some(module) = self.module_doc_for_key(&module_key.key, project, false) else {
+                continue;
+            };
+            if module.params.is_empty() || module.name.eq_ignore_ascii_case("set_fact") {
+                continue;
+            }
+            let Some(index) = keys
+                .iter()
+                .position(|key| key.line == module_key.line && key.key_start == module_key.key_start)
+            else {
+                continue;
+            };
+            let module_col = module_key.column;
+            let mut child_indent: Option<usize> = None;
+            for key in &keys[index + 1..] {
+                if key.line > module_key.line && key.column <= module_col {
+                    break;
+                }
+                if key.line == module_key.line && key.key_start <= module_key.key_end {
+                    continue;
+                }
+                if key.column <= module_col {
+                    continue;
+                }
+                let indent = match child_indent {
+                    Some(indent) => indent,
+                    None => {
+                        child_indent = Some(key.column);
+                        key.column
+                    }
+                };
+                if key.column != indent || module.param(&key.key).is_some() {
+                    continue;
+                }
+                let range = range_at_with(doc, &starts, key.key_start, key.key_end);
+                if let Some(param) = module.param_alias(&key.key) {
+                    out.push(
+                        Diagnostic::new(
+                            range,
+                            Severity::Warning,
+                            format!(
+                                "Parameter `{}` is an alias of `{}`; use `{}` instead",
+                                key.key, param.name, param.name
+                            ),
+                        )
+                        .code("module-parameter-alias"),
+                    );
+                } else {
+                    let suggestion = nearest_parameter(&module, &key.key)
+                        .map(|name| format!(" Did you mean `{name}`?"))
+                        .unwrap_or_default();
+                    out.push(
+                        Diagnostic::new(
+                            range,
+                            Severity::Error,
+                            format!(
+                                "Unknown parameter `{}` for module `{}`.{}",
+                                key.key, module.fqcn, suggestion
+                            ),
+                        )
+                        .code("unknown-module-parameter"),
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_ascii_lowercase().chars().collect();
+    let b: Vec<char> = b.to_ascii_lowercase().chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
+fn nearest_parameter(module: &modules::ModuleDoc, name: &str) -> Option<String> {
+    module
+        .params
+        .iter()
+        .map(|param| (edit_distance(&param.name, name), param.name.as_str()))
+        .filter(|(distance, _)| *distance <= 3)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1554,6 +1763,7 @@ impl Plugin for AnsiblePlugin {
             && let Some(project) = projects.first()
         {
             self.load_installed_modules(project);
+            self.preload_module_docs(&projects);
         } else {
             self.installed_modules_attempted = true;
         }
@@ -1624,6 +1834,7 @@ impl Plugin for AnsiblePlugin {
                 self.doc_cache.clear();
                 self.load_installed_modules(&project);
                 self.ensure_cache(&project, true)?;
+                self.preload_module_docs(std::slice::from_ref(&project));
                 let (files, defs) = self
                     .cache
                     .as_ref()
@@ -2805,6 +3016,11 @@ impl DiagnosticsProvider for AnsiblePlugin {
             out.extend(special_value_diagnostics(doc));
             out.truncate(200);
         }
+        if out.len() < 200 {
+            let project = host::project_of(&doc.path);
+            out.extend(self.module_parameter_diagnostics(doc, project.as_ref()));
+            out.truncate(200);
+        }
         let mut seen: HashSet<(String, usize)> = HashSet::new();
         for def in &doc_defs {
             if def.source == "template" || !seen.insert((def.name.clone(), def.line)) {
@@ -3425,7 +3641,11 @@ impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
                 self.clear_installed_modules();
                 self.doc_cache.clear();
                 self.load_installed_modules(&project);
-                self.ensure_cache(&project, true)
+                let result = self.ensure_cache(&project, true);
+                if result.is_ok() {
+                    self.preload_module_docs(std::slice::from_ref(&project));
+                }
+                result
             }
             "inventory" => Self::inventory_graph(&project).map(|graph| {
                 let _ = host::output_clear("Ansible Inventory");
@@ -3936,16 +4156,59 @@ mod tests {
             version: 1,
             text: text.into(),
         };
-        assert_eq!(process_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(process_calls.load(Ordering::SeqCst), 2);
         let items = Providers::completion(&mut plugin, &doc, Position::new(1, 4), None);
-        assert_eq!(process_calls.load(Ordering::SeqCst), 1);
-        assert!(!items.iter().any(|item| item.label == "state"));
+        assert_eq!(process_calls.load(Ordering::SeqCst), 2);
+        assert!(items.iter().any(|item| item.label == "state"));
         let hover = HoverProvider::hover(&mut plugin, &doc, position_of(text, "state")).unwrap();
         assert!(hover.markdown.contains("community.general.ufw.state"));
         assert_eq!(process_calls.load(Ordering::SeqCst), 2);
         let items = Providers::completion(&mut plugin, &doc, Position::new(1, 4), None);
         assert!(items.iter().any(|item| item.label == "state"));
         assert_eq!(process_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn module_parameter_diagnostics_flag_aliases_and_unknown_params() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "process:ansible-doc",
+        ]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        let text = "- community.general.ufw:\n    rule: allow\n    src: \"10.0.0.0/8\"\n    bogus: true\n";
+        mock.add_file("/p/site.yml", text);
+        mock.on_process("ansible-doc", |args, _| {
+            let stdout = if args.iter().any(|arg| *arg == "--list") {
+                r#"{"community.general.ufw":{}}"#
+            } else {
+                r#"{"community.general.ufw":{"doc":{"module":"community.general.ufw","short_description":"Manage firewall","options":{"rule":{"description":"Rule.","type":"str"},"from_ip":{"description":"Source.","type":"str","aliases":["from","src"]}}}}}"#
+            };
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = AnsiblePlugin::default();
+        plugin.activate(&Context::default()).unwrap();
+        let doc = Document {
+            path: "/p/site.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let diagnostics = DiagnosticsProvider::diagnostics(&mut plugin, &doc);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.code.as_deref() == Some("module-parameter-alias")
+                && diagnostic.message.contains("src")
+                && diagnostic.message.contains("from_ip")
+        }));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.code.as_deref() == Some("unknown-module-parameter")
+                && diagnostic.message.contains("bogus")
+        }));
     }
 
     #[test]
@@ -4501,11 +4764,15 @@ mod tests {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
         mock.on_process("ansible-doc", move |args, _| {
-            assert!(args.iter().any(|arg| *arg == "--list"));
-            calls_clone.fetch_add(1, Ordering::SeqCst);
+            let stdout = if args.iter().any(|arg| *arg == "--list") {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                r#"{"community.general.ufw":"Manage firewall rules"}"#.into()
+            } else {
+                r#"{"community.general.ufw":{"doc":{"module":"community.general.ufw","short_description":"Manage firewall rules","options":{"state":{"description":"State.","type":"str"}}}}}"#.into()
+            };
             Ok(openidea_plugin::ProcessOutput {
                 status: Some(0),
-                stdout: r#"{"community.general.ufw":"Manage firewall rules"}"#.into(),
+                stdout,
                 stderr: String::new(),
             })
         });

@@ -25,6 +25,7 @@ pub struct ParamDoc {
     pub ty: String,
     pub default: Option<String>,
     pub choices: Vec<String>,
+    pub aliases: Vec<String>,
 }
 
 /// A module known to the editor: built in, shipped by a collection, or a
@@ -737,6 +738,14 @@ impl ModuleDoc {
             .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
+    pub fn param_alias(&self, name: &str) -> Option<&ParamDoc> {
+        self.params.iter().find(|p| {
+            p.aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+        })
+    }
+
     /// Markdown documentation for hover and commands.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -1086,6 +1095,11 @@ impl ModuleDoc {
                     .and_then(|value| value.as_array())
                     .map(|items| items.iter().map(json_plain_text).collect())
                     .unwrap_or_default();
+                let aliases = info
+                    .get("aliases")
+                    .and_then(|value| value.as_array())
+                    .map(|items| items.iter().map(json_plain_text).collect())
+                    .unwrap_or_default();
                 params.push(ParamDoc {
                     name: param_name.clone(),
                     description,
@@ -1093,6 +1107,7 @@ impl ModuleDoc {
                     ty,
                     default,
                     choices,
+                    aliases,
                 });
             }
         }
@@ -1239,6 +1254,7 @@ impl ModuleDoc {
                     ty,
                     default,
                     choices,
+                    aliases: Vec::new(),
                 });
             }
         }
@@ -1768,6 +1784,7 @@ fn parse_python_module(path: &str, text: &str, fqcn_base: Option<&str>) -> Optio
                         }
                     }
                     "choices" => param.choices = yaml_field_list(&doc, field),
+                    "aliases" => param.aliases = yaml_field_list(&doc, field),
                     _ => {}
                 }
             }
