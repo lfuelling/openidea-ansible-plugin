@@ -76,17 +76,14 @@ fn collection_identity(project: &Project, root: &str) -> Option<(String, String)
     for file in ["galaxy.yml", "galaxy.yaml"] {
         let path = format!("{}/{}", root.trim_end_matches('/'), file);
         if let Ok(text) = project.read_file(&path) {
-            let mut namespace = None;
-            let mut name = None;
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some(value) = line.strip_prefix("namespace:") {
-                    namespace = Some(value.trim().trim_matches(['\'', '"']).to_string());
-                } else if let Some(value) = line.strip_prefix("name:") {
-                    name = Some(value.trim().trim_matches(['\'', '"']).to_string());
-                }
-            }
-            if let (Some(namespace), Some(name)) = (namespace, name) {
+            let keys = crate::yaml_scan::scan_keys(&text);
+            let value = |name: &str| {
+                keys.iter()
+                    .find(|key| key.indent == 0 && key.key == name)
+                    .map(|key| key.value.trim().trim_matches(['\'', '"']).to_string())
+                    .filter(|value| !value.is_empty())
+            };
+            if let (Some(namespace), Some(name)) = (value("namespace"), value("name")) {
                 return Some((namespace, name));
             }
         }
@@ -368,6 +365,21 @@ impl Structure {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn galaxy_metadata_ignores_comments_and_block_scalars() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file(
+            "/p/galaxy.yml",
+            "namespace: acme\nname: tools # collection name\ndescription: |\n  name: fake\n",
+        );
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        assert_eq!(
+            collection_identity(&project, "/p"),
+            Some(("acme".into(), "tools".into()))
+        );
+    }
 
     #[test]
     fn detects_roles_vars_and_collections() {
