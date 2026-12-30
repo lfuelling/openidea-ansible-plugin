@@ -35,6 +35,37 @@ pub struct JinjaInfo {
     pub defs: Vec<Name>,
 }
 
+/// The first `close` outside a single- or double-quoted Jinja string.
+fn find_unquoted_close(text: &str, close: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(close.as_bytes()) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// All Jinja blocks in `text`.
 pub fn spans(text: &str) -> Vec<Span> {
     let bytes = text.as_bytes();
@@ -56,7 +87,12 @@ pub fn spans(text: &str) -> Vec<Span> {
         let found = if missing_closers.contains(&close) {
             None
         } else {
-            match rest.find(close) {
+            let found = if kind == SpanKind::Comment {
+                rest.find(close)
+            } else {
+                find_unquoted_close(rest, close)
+            };
+            match found {
                 Some(pos) => Some(pos),
                 None => {
                     missing_closers.push(close);
@@ -661,6 +697,32 @@ mod tests {
         assert_eq!(spans.len(), 4);
         assert_eq!(&text[spans[0].content_start..spans[0].content_end], " x ");
         assert_eq!(spans[0].kind, SpanKind::Expression);
+    }
+
+    #[test]
+    fn delimiters_inside_strings_do_not_end_blocks() {
+        let text = "{{ \"}}\" }}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(&text[blocks[0].content_start..blocks[0].content_end], " \"}}\" ");
+        assert_eq!(blocks[0].end, text.len());
+
+        let text = "{% set x = \"%}\" %}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            &text[blocks[0].content_start..blocks[0].content_end],
+            " set x = \"%}\" "
+        );
+        assert_eq!(blocks[0].end, text.len());
+
+        let text = "{{ '}}' }}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            &text[blocks[0].content_start..blocks[0].content_end],
+            " '}}' "
+        );
     }
 
     #[test]
