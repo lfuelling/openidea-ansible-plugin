@@ -2756,7 +2756,17 @@ impl SyntaxDecorations for AnsiblePlugin {
         let Some(project) = host::project_of(&doc.path) else {
             return Vec::new();
         };
-        let Ok(text) = project.read_file(&doc.path) else {
+        let text = host::open_editors()
+            .ok()
+            .and_then(|editors| {
+                editors
+                    .iter()
+                    .any(|editor| editor.path == doc.path)
+                    .then(|| project.document(&doc.path).ok().map(|document| document.text))
+                    .flatten()
+            })
+            .or_else(|| project.read_file(&doc.path).ok());
+        let Some(text) = text else {
             return Vec::new();
         };
         if vault::is_vault(&text) {
