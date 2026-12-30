@@ -108,6 +108,16 @@ fn has_path_segment(path: &str, segment: &str) -> bool {
     path.split('/').any(|part| part == segment)
 }
 
+fn is_inventory_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name == "hosts"
+        || name == "inventory"
+        || name.ends_with(".yml")
+        || name.ends_with(".yaml")
+        || name.ends_with(".json")
+        || name.ends_with(".ini")
+}
+
 /// Whether a YAML path is variable/task data rather than a playbook.
 fn is_playbook_candidate(rel: &str) -> bool {
     if has_path_segment(rel, "group_vars")
@@ -284,7 +294,7 @@ impl Structure {
                         s.group_vars.push(path);
                     } else if has_path_segment(&rel, "host_vars") {
                         s.host_vars.push(path);
-                    } else {
+                    } else if is_inventory_file(&path) {
                         s.inventories.push(path);
                     }
                 }
@@ -510,6 +520,20 @@ mod tests {
         assert!(structure.playbooks.contains(&"/p/site.yml".to_string()));
         assert!(!structure.playbooks.contains(&"/p/meta/main.yml".to_string()));
         assert!(!structure.playbooks.contains(&"/p/files/data.yml".to_string()));
+    }
+
+    #[test]
+    fn inventory_patterns_only_accept_supported_formats() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.add_file("/p/inventory.yml", "all:\n  hosts:\n    web1:\n");
+        mock.add_file("/p/inventory.j2", "{{ inventory }}\n");
+        mock.add_file("/p/inventory.example", "all:\n");
+        let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
+        let structure = Structure::detect(&project).unwrap();
+        assert!(structure.inventories.contains(&"/p/inventory.yml".to_string()));
+        assert!(!structure.inventories.contains(&"/p/inventory.j2".to_string()));
+        assert!(!structure.inventories.contains(&"/p/inventory.example".to_string()));
     }
 
     #[test]
