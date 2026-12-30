@@ -1676,6 +1676,7 @@ impl AnsiblePlugin {
                 }
                 let encrypted = vault::encrypt(&text, password).map_err(Error::Failed)?;
                 project.write_file(path, &encrypted)?;
+                self.remove_vault_password(path);
                 let body = format!(
                     "Encrypted {}",
                     util::display_path(&project.root().unwrap_or_default(), path)
@@ -1736,6 +1737,7 @@ impl AnsiblePlugin {
                             return Err(Error::Cancelled);
                         }
                         project.write_file(path, &plain)?;
+                        self.remove_vault_password(path);
                     }
                     VaultAction::Encrypt => unreachable!(),
                 }
@@ -4336,6 +4338,40 @@ mod tests {
             plugin.vault_passwords.get("/p/secret.yml").unwrap(),
             b"new-password"
         );
+    }
+
+    #[test]
+    fn encrypt_and_decrypt_drop_cached_edit_passwords() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/secret.yml", "password: hunter2\n");
+        mock.select_paths(&["/p/secret.yml"]);
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        plugin.cache_vault_password("/p/secret.yml", "stale");
+        plugin
+            .run_command("ansible.vault.encrypt", &ctx, None)
+            .unwrap();
+        Views::handle(
+            &mut plugin,
+            "vault-password",
+            ViewEvent::Message(r#"{"password":"pw"}"#.into()),
+            &ctx,
+        )
+        .unwrap();
+        assert!(plugin.vault_passwords.is_empty());
+        mock.answer_next_prompt(Some(&[]));
+        plugin
+            .run_command("ansible.vault.decrypt", &ctx, None)
+            .unwrap();
+        Views::handle(
+            &mut plugin,
+            "vault-password",
+            ViewEvent::Message(r#"{"password":"pw"}"#.into()),
+            &ctx,
+        )
+        .unwrap();
+        assert!(plugin.vault_passwords.is_empty());
     }
 
     #[test]
