@@ -2778,13 +2778,17 @@ impl SemanticTokens for AnsiblePlugin {
                 let mut offset = 0;
                 for line in doc.text.split('\n') {
                     let start = offset;
-                    let end = offset + line.len();
-                    offset = end + 1;
-                    let trimmed = line.trim_start();
-                    let lead = line.len() - trimmed.len();
+                    offset += line.len() + 1;
+                    let code = util::strip_ini_comment(line);
+                    let trimmed = code.trim_start();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let lead = code.len() - trimmed.len();
+                    let code_end = start + code.len();
                     if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                        raw.push((start + lead, end, TokenKind::Namespace, vec![], 2));
-                    } else if let Some(eq) = line.find('=') {
+                        raw.push((start + lead, code_end, TokenKind::Namespace, vec![], 2));
+                    } else if let Some(eq) = code.find('=') {
                         raw.push((start + lead, start + eq, TokenKind::Property, vec![], 1));
                     }
                 }
@@ -3342,6 +3346,30 @@ mod tests {
         assert_eq!(kind_of("{{"), Some(TokenKind::Operator));
         assert_eq!(kind_of("myvar"), Some(TokenKind::Variable));
         assert_eq!(kind_of("}}"), Some(TokenKind::Operator));
+    }
+
+    #[test]
+    fn inventory_semantic_tokens_skip_comments() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let doc = Document {
+            path: "/p/hosts".into(),
+            language: "ansible-inventory".into(),
+            version: 1,
+            text: "# foo=bar\n; baz=qux\nhost1 var=1\n".into(),
+        };
+        let tokens = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let starts = line_starts(&doc.text);
+        let texts: Vec<_> = tokens
+            .iter()
+            .map(|token| {
+                let start = util::offset(&doc.text, &starts, token.range.start);
+                let end = util::offset(&doc.text, &starts, token.range.end);
+                &doc.text[start..end]
+            })
+            .collect();
+        assert!(!texts.iter().any(|text| text.contains('#') || text.contains(';')));
+        assert!(texts.iter().any(|text| *text == "host1 var"));
     }
 
     #[test]
