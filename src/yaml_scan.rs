@@ -182,7 +182,7 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
             value_start: line_offset + value_start,
             line: line_no,
         });
-        if quote.is_none() && (value.starts_with('|') || value.starts_with('>')) {
+        if value.starts_with('|') || value.starts_with('>') {
             block_indent = Some(indent);
         }
         // Inline flow mappings: `vars: {a: 1, b: 2}`.
@@ -594,6 +594,16 @@ mod tests {
         );
         let a = &keys[2];
         assert_eq!(&text[a.key_start..a.key_end], "a");
+    }
+
+    #[test]
+    fn quoted_key_block_scalars_are_not_scanned_as_keys() {
+        let text = "\"script\": |\n  x: y\nnext: 1\n";
+        let keys = scan_keys(text);
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["script", "next"]
+        );
     }
 
     #[test]
