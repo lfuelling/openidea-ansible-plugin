@@ -68,7 +68,7 @@ extensions = ["yml", "yaml", "json", "ini", "j2", "jinja", "jinja2"]
 id = "vault-password"
 title = "Ansible Vault Password"
 web = "web/vault-password.html"
-width = 420
+width = 360
 height = 200
 popup = true
 
