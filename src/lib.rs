@@ -115,7 +115,7 @@ const JINJA_KEYWORD: (&str, &str) = ("#cf8e6d", "#0033b3");
 const JINJA_STRING: (&str, &str) = ("#6aab73", "#067d17");
 const JINJA_NUMBER: (&str, &str) = ("#2aacb8", "#1750eb");
 const JINJA_OPERATOR: (&str, &str) = ("#bcbec4", "#080808");
-const JINJA_VARIABLE: (&str, &str) = ("#c586c0", "#7a3e9d");
+const JINJA_VARIABLE: (&str, &str) = ("#bcbec4", "#080808");
 const JINJA_FILTER: (&str, &str) = ("#56a8f5", "#00627a");
 const JINJA_COMMENT: (&str, &str) = ("#7a7e85", "#8c8c8c");
 
@@ -3293,12 +3293,11 @@ impl SemanticTokens for AnsiblePlugin {
                 ));
             }
             for reference in document_refs(doc) {
-                let modifiers = vec![TokenModifier::DefaultLibrary];
                 raw.push((
                     reference.start,
                     reference.end,
                     TokenKind::Variable,
-                    modifiers,
+                    vec![],
                     1,
                 ));
             }
