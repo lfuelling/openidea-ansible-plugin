@@ -1850,7 +1850,7 @@ impl Providers for AnsiblePlugin {
         };
         let project = host::project_of(&doc.path);
         let module_doc = module_key.as_ref().and_then(|(key, _, _)| {
-            self.module_doc_for_key(key, project.as_ref(), true)
+            self.module_doc_for_key(key, project.as_ref(), false)
         });
         let choice = if jinja {
             Choice::Variable
@@ -3369,6 +3369,7 @@ mod tests {
 
     #[test]
     fn installed_collection_modules_support_parameter_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let mock = MockHost::install().with_capabilities(&[
             "project.read",
             "editor.read",
@@ -3377,10 +3378,18 @@ mod tests {
         mock.add_project("/p");
         mock.set_project_root(Some("/p"));
         mock.add_file("/p/site.yml", "- community.general.ufw:\n    \n");
-        mock.on_process("ansible-doc", |_, _| {
+        let process_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let process_calls_clone = process_calls.clone();
+        mock.on_process("ansible-doc", move |_, args| {
+            process_calls_clone.fetch_add(1, Ordering::SeqCst);
+            let stdout = if args.iter().any(|arg| *arg == "--list") {
+                r#"{"community.general.ufw":{}}"#
+            } else {
+                r#"{"community.general.ufw":{"doc":{"module":"community.general.ufw","short_description":"Manage firewall","options":{"state":{"description":"State.","choices":["enabled","disabled"],"type":"str"}}}}}"#
+            };
             Ok(openidea_plugin::ProcessOutput {
                 status: Some(0),
-                stdout: r#"{"community.general.ufw":{"doc":{"module":"community.general.ufw","short_description":"Manage firewall","options":{"state":{"description":"State.","choices":["enabled","disabled"],"type":"str"}}}}}"#.into(),
+                stdout: stdout.into(),
                 stderr: String::new(),
             })
         });
@@ -3393,10 +3402,16 @@ mod tests {
             version: 1,
             text: text.into(),
         };
+        assert_eq!(process_calls.load(Ordering::SeqCst), 1);
         let items = Providers::completion(&mut plugin, &doc, Position::new(1, 4), None);
-        assert!(items.iter().any(|item| item.label == "state"));
+        assert_eq!(process_calls.load(Ordering::SeqCst), 1);
+        assert!(!items.iter().any(|item| item.label == "state"));
         let hover = HoverProvider::hover(&mut plugin, &doc, position_of(text, "state")).unwrap();
         assert!(hover.markdown.contains("community.general.ufw.state"));
+        assert_eq!(process_calls.load(Ordering::SeqCst), 2);
+        let items = Providers::completion(&mut plugin, &doc, Position::new(1, 4), None);
+        assert!(items.iter().any(|item| item.label == "state"));
+        assert_eq!(process_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
