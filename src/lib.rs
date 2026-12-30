@@ -1520,11 +1520,7 @@ impl Plugin for AnsiblePlugin {
                 } else {
                     nav::normalize_path(&format!("{}/{}", root.trim_end_matches('/'), path))
                 };
-                let root_norm = nav::normalize_path(&root);
-                if root_norm != "/"
-                    && candidate != root_norm
-                    && !candidate.starts_with(&format!("{root_norm}/"))
-                {
+                if !nav::within_project_root(&root, &candidate) {
                     return Err(Error::Invalid("path outside the project".into()));
                 }
                 host::open_location(&candidate, 0, 0)?;
@@ -3328,6 +3324,26 @@ mod tests {
         assert!(plugin.run_command("ansible.open-path", &ctx, Some("../outside")).is_err());
         assert!(plugin.run_command("ansible.open-path", &ctx, Some(r"C:\p\ok.yml")).is_err());
         assert!(plugin.run_command("ansible.open-path", &ctx, Some("/p/ok.yml")).is_ok());
+    }
+
+    #[test]
+    fn open_path_compares_windows_project_paths_case_insensitively() {
+        let mock = MockHost::install();
+        mock.add_project(r"C:\Project");
+        mock.set_project_root(Some(r"C:\Project"));
+        mock.add_file(r"C:\Project\ok.yml", "x: 1\n");
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        assert!(
+            plugin
+                .run_command("ansible.open-path", &ctx, Some(r"c:\project\ok.yml"))
+                .is_ok()
+        );
+        assert!(
+            plugin
+                .run_command("ansible.open-path", &ctx, Some(r"c:\project\..\outside.yml"))
+                .is_err()
+        );
     }
 
     #[test]
