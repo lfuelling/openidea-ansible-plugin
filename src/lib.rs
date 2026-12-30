@@ -311,7 +311,14 @@ fn plugin_docs_url(name: &str, suffix: &str, registry: &modules::ModuleRegistry)
     let namespace = parts.next()?;
     let collection = parts.next()?;
     let module = parts.next()?;
-    if parts.next().is_some() {
+    if parts.next().is_some()
+        || namespace.is_empty()
+        || collection.is_empty()
+        || module.is_empty()
+        || !namespace.bytes().all(util::is_ident)
+        || !collection.bytes().all(util::is_ident)
+        || !module.bytes().all(util::is_ident)
+    {
         return None;
     }
     Some(format!(
@@ -3259,6 +3266,22 @@ mod tests {
         assert!(range.markdown.contains("range(stop)"));
         let length = HoverProvider::hover(&mut plugin, &doc, position_of(text, "length")).unwrap();
         assert!(length.markdown.contains("number of items"));
+    }
+
+    #[test]
+    fn module_docs_url_rejects_invalid_registry_fqcns() {
+        let mut registry = modules::ModuleRegistry::new();
+        registry.add(modules::ModuleDoc {
+            name: "evil".into(),
+            fqcn: "acme.tools.foo/../../evil".into(),
+            ..Default::default()
+        });
+        assert!(plugin_docs_url("evil", "module", &registry).is_none());
+        assert!(
+            plugin_docs_url("ansible.builtin.copy", "module", &registry)
+                .unwrap()
+                .starts_with("https://docs.ansible.com/")
+        );
     }
 
     #[test]
