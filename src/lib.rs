@@ -188,6 +188,15 @@ fn lint_diagnostic_range(text: Option<&str>, line: u32, column: u32) -> Range {
     )
 }
 
+fn lint_diagnostic_path(root: &str, file: &str) -> Option<String> {
+    let candidate = if nav::is_absolute_path(file) {
+        nav::normalize_path(file)
+    } else {
+        nav::normalize_path(&util::join(root, file))
+    };
+    nav::within_project_root(root, &candidate).then_some(candidate)
+}
+
 fn local_def(
     name: &str,
     path: &str,
@@ -1273,10 +1282,8 @@ impl AnsiblePlugin {
         let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
         for issue in &issues {
             let Some(file) = &issue.file else { continue };
-            let path = if file.starts_with('/') {
-                file.clone()
-            } else {
-                util::join(&root, file)
+            let Some(path) = lint_diagnostic_path(&root, file) else {
+                continue;
             };
             let text = file_cache
                 .entry(path.clone())
@@ -4142,6 +4149,24 @@ mod tests {
         let range = lint_diagnostic_range(Some("abc\n"), 99, 2);
         assert_eq!(range.start, Position::new(1, 0));
         assert_eq!(range.end, Position::new(1, 0));
+    }
+
+    #[test]
+    fn lint_paths_normalize_windows_absolutes_and_reject_escape() {
+        assert_eq!(
+            lint_diagnostic_path("/p", "site.yml").as_deref(),
+            Some("/p/site.yml")
+        );
+        assert_eq!(
+            lint_diagnostic_path("/p", "/p/site.yml").as_deref(),
+            Some("/p/site.yml")
+        );
+        assert_eq!(
+            lint_diagnostic_path(r"C:\p", r"C:\p\site.yml").as_deref(),
+            Some("C:/p/site.yml")
+        );
+        assert!(lint_diagnostic_path("/p", "../../outside.yml").is_none());
+        assert!(lint_diagnostic_path("/p", "/outside.yml").is_none());
     }
 
     #[test]

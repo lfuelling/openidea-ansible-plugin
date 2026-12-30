@@ -412,7 +412,7 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
-fn within_project_root(root: &str, candidate: &str) -> bool {
+pub(crate) fn within_project_root(root: &str, candidate: &str) -> bool {
     let root = normalize_path(root);
     let candidate = normalize_path(candidate);
     if root == "/" {
