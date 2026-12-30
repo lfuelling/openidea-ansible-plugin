@@ -2613,9 +2613,31 @@ impl HoverProvider for AnsiblePlugin {
         }
         let doc_defs = document_defs(doc);
         let index = self.index_for_path(&doc.path);
-        let defs = lookup_all(index, &doc_defs, &word);
+        let mut name = word.as_str();
+        let mut defs = lookup_all(index, &doc_defs, name);
+        let mut hover_start = start;
+        let mut hover_end = end;
+        let in_bare_expression = yaml_scan::jinja_expression_ranges(&doc.text)
+            .iter()
+            .any(|(range_start, range_end)| *range_start <= start && end <= *range_end);
+        if defs.is_empty() && word.contains('.') && in_bare_expression {
+            let base = word.split('.').next().unwrap_or(name);
+            let base_defs = lookup_all(index, &doc_defs, base);
+            if !base_defs.is_empty() {
+                let bytes = doc.text.as_bytes();
+                while hover_start < hover_end && !util::is_ident_start(bytes[hover_start]) {
+                    hover_start += 1;
+                }
+                hover_end = hover_start;
+                while hover_end < end && util::is_ident(bytes[hover_end]) {
+                    hover_end += 1;
+                }
+                name = base;
+                defs = base_defs;
+            }
+        }
         if !defs.is_empty() {
-            let mut md = format!("**Variable `{word}`**\n\n");
+            let mut md = format!("**Variable `{name}`**\n\n");
             for def in defs.iter().take(10) {
                 md.push_str(&format!(
                     "- `{}` at {}:{}\n",
@@ -2624,7 +2646,9 @@ impl HoverProvider for AnsiblePlugin {
                     def.line + 1
                 ));
             }
-            return Some(Hover::new(md).range(range_at_with(doc, &starts, start, end)));
+            return Some(
+                Hover::new(md).range(range_at_with(doc, &starts, hover_start, hover_end)),
+            );
         }
         None
     }
@@ -3809,6 +3833,22 @@ mod tests {
         let hover = HoverProvider::hover(&mut plugin, &doc, Position::new(1, 3)).unwrap();
         assert!(hover.markdown.contains("Conditional expression"));
         assert!(hover.markdown.contains("Ansible task/play keyword"));
+    }
+
+    #[test]
+    fn hover_resolves_bare_dotted_references() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/group_vars/all.yml", "foo: 1\n");
+        let mut plugin = AnsiblePlugin::default();
+        let text = "when: foo.bar\n";
+        let doc = editor(text);
+        let hover = HoverProvider::hover(&mut plugin, &doc, position_of(text, "foo")).unwrap();
+        assert!(hover.markdown.contains("Variable `foo`"));
+        let range = hover.range.unwrap();
+        assert_eq!(range.start.character, 6);
+        assert_eq!(range.end.character, 9);
     }
 
     #[test]
