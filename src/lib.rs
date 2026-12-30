@@ -3293,11 +3293,7 @@ impl SemanticTokens for AnsiblePlugin {
                 ));
             }
             for reference in document_refs(doc) {
-                let modifiers = if vars::is_magic(&reference.name) {
-                    vec![TokenModifier::DefaultLibrary]
-                } else {
-                    vec![]
-                };
+                let modifiers = vec![TokenModifier::DefaultLibrary];
                 raw.push((
                     reference.start,
                     reference.end,
@@ -3314,14 +3310,33 @@ impl SemanticTokens for AnsiblePlugin {
                 jinja::TokenClass::Comment => TokenKind::Comment,
                 jinja::TokenClass::Filter => TokenKind::Function,
             };
+            let jinja_modifiers = |class: jinja::TokenClass| {
+                if class == jinja::TokenClass::Filter {
+                    vec![TokenModifier::Declaration]
+                } else {
+                    vec![]
+                }
+            };
             for span in jinja::spans(&doc.text) {
                 for token in jinja::block_tokens(&doc.text, span) {
-                    raw.push((token.start, token.end, jinja_kind(token.class), vec![], 2));
+                    raw.push((
+                        token.start,
+                        token.end,
+                        jinja_kind(token.class),
+                        jinja_modifiers(token.class),
+                        2,
+                    ));
                 }
             }
             for (start, end) in yaml_scan::jinja_expression_ranges(&doc.text) {
                 for token in jinja::expression_tokens(&doc.text, start, end) {
-                    raw.push((token.start, token.end, jinja_kind(token.class), vec![], 2));
+                    raw.push((
+                        token.start,
+                        token.end,
+                        jinja_kind(token.class),
+                        jinja_modifiers(token.class),
+                        2,
+                    ));
                 }
             }
 
