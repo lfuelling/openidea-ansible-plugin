@@ -1253,51 +1253,55 @@ impl ModuleRegistry {
 
 /// Extracts the first `DOCUMENTATION = ...` string of an Ansible module.
 pub fn python_documentation(text: &str) -> Option<String> {
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if !trimmed.starts_with("DOCUMENTATION") {
             continue;
         }
-        let after = &trimmed["DOCUMENTATION".len()..];
-        let after = after.trim_start();
+        let after = trimmed["DOCUMENTATION".len()..].trim_start();
         if !after.starts_with('=') {
             continue;
         }
-        let mut rest = after[1..].trim_start().to_string();
-        // The documentation may start on the same line or after it.
-        loop {
-            if let Some(pos) = ["'''", "\"\"\""]
-                .iter()
-                .filter_map(|q| rest.find(q).map(|p| (p, *q)))
-                .min_by_key(|(p, _)| *p)
-            {
-                let (start, quote) = pos;
-                let content_start = start + 3;
-                let mut content = rest[content_start..].to_string();
-                if let Some(end) = content.find(quote) {
-                    content.truncate(end);
-                    return Some(content);
-                }
-                for line in lines.by_ref() {
-                    if let Some(end) = line.find(quote) {
-                        content.push('\n');
-                        content.push_str(&line[..end]);
-                        return Some(content);
-                    }
-                    content.push('\n');
-                    content.push_str(line);
-                }
+        let mut line_index = index;
+        let mut rest = after[1..].trim_start();
+        if rest.is_empty() {
+            line_index += 1;
+            while line_index < lines.len() && lines[line_index].trim().is_empty() {
+                line_index += 1;
+            }
+            if line_index >= lines.len() {
+                return None;
+            }
+            rest = lines[line_index].trim_start();
+        }
+        rest = rest
+            .strip_prefix('r')
+            .or_else(|| rest.strip_prefix('R'))
+            .unwrap_or(rest)
+            .trim_start();
+        let quote = if rest.starts_with("'''") {
+            "'''"
+        } else if rest.starts_with("\"\"\"") {
+            "\"\"\""
+        } else {
+            continue;
+        };
+        let mut content = rest[3..].to_string();
+        if let Some(end) = content.find(quote) {
+            content.truncate(end);
+            return Some(content);
+        }
+        for line in lines.iter().skip(line_index + 1) {
+            if let Some(end) = line.find(quote) {
+                content.push('\n');
+                content.push_str(&line[..end]);
                 return Some(content);
             }
-            match lines.next() {
-                Some(line) => {
-                    rest.push('\n');
-                    rest.push_str(line);
-                }
-                None => return None,
-            }
+            content.push('\n');
+            content.push_str(line);
         }
+        return Some(content);
     }
     None
 }
@@ -1693,6 +1697,17 @@ options:
             .find(|line| line.starts_with("| `dest`"))
             .unwrap();
         assert_eq!(row.matches(" | ").count(), 4);
+    }
+
+    #[test]
+    fn python_documentation_ignores_unrelated_later_strings() {
+        let source = "DOCUMENTATION = None\nEXAMPLES = r'''\nunrelated\n'''\n";
+        assert!(python_documentation(source).is_none());
+        let source = "DOCUMENTATION = r'''\nmodule: widget\n'''\n";
+        assert_eq!(
+            python_documentation(source).as_deref(),
+            Some("\nmodule: widget\n")
+        );
     }
 
     #[test]
