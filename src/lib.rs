@@ -548,6 +548,21 @@ fn yaml_symbols(doc: &Document, registry: &modules::ModuleRegistry) -> Vec<Docum
     out
 }
 
+/// Whether `doc` is a virtual document the host created for an injected
+/// language. The host asks providers for both the injected document and the
+/// outer editor document, so answering on the virtual one duplicates hovers.
+fn is_injected_document(doc: &Document) -> bool {
+    let path = doc.path.replace('\\', "/").to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    let template = name.ends_with(".j2")
+        || name.ends_with(".jinja")
+        || name.ends_with(".jinja2");
+    let jinja = doc.language.eq_ignore_ascii_case("jinja")
+        || doc.language.eq_ignore_ascii_case("jinja2")
+        || doc.language.eq_ignore_ascii_case("j2");
+    jinja != template
+}
+
 fn underlying_language(path: &str, text: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let known = [
@@ -2107,7 +2122,8 @@ impl DiagnosticsProvider for AnsiblePlugin {
 
 impl HoverProvider for AnsiblePlugin {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
-        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
+        if is_vault_language(&doc.language) || vault::is_vault(&doc.text) || is_injected_document(doc)
+        {
             return None;
         }
         let starts = line_starts(&doc.text);
@@ -2975,6 +2991,50 @@ mod tests {
         assert!(range.markdown.contains("range(stop)"));
         let length = HoverProvider::hover(&mut plugin, &doc, position_of(text, "length")).unwrap();
         assert!(length.markdown.contains("number of items"));
+    }
+
+    #[test]
+    fn hover_ignores_injected_virtual_documents() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let text = "- debug:\n    msg: \"{{ items | trim }}\"\n";
+        let injected_jinja = Document {
+            path: "/p/site.yml".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: text.into(),
+        };
+        assert!(
+            HoverProvider::hover(
+                &mut plugin,
+                &injected_jinja,
+                position_of(text, "trim")
+            )
+            .is_none()
+        );
+        let template_text = "{{ items | trim }}\n";
+        let template = Document {
+            path: "/p/templates/site.yml.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: template_text.into(),
+        };
+        let hover = HoverProvider::hover(
+            &mut plugin,
+            &template,
+            position_of(template_text, "trim"),
+        )
+        .unwrap();
+        assert!(hover.markdown.contains("Strip leading and trailing characters"));
+        let injected_yaml = Document {
+            path: "/p/templates/site.yml.j2".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "name: demo\n          \n".into(),
+        };
+        assert!(
+            HoverProvider::hover(&mut plugin, &injected_yaml, Position::new(0, 3)).is_none()
+        );
     }
 
     #[test]
