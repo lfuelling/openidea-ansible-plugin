@@ -117,7 +117,7 @@ fn key_values(text: &str, key: &yaml_scan::KeyLine) -> Vec<(String, usize, usize
     let mut out = Vec::new();
     let mut line_no = key.line + 1;
     while line_no < lines.len() {
-        let line = lines[line_no];
+        let line = util::strip_comment(lines[line_no]);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             line_no += 1;
@@ -812,6 +812,17 @@ mod tests {
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].value, "real.j2");
+    }
+
+    #[test]
+    fn block_list_values_strip_trailing_comments() {
+        let refs = handler_refs("notify:\n  - Restart web # comment\n");
+        assert_eq!(refs[0].name, "Restart web");
+        let hosts = host_refs("hosts:\n  - web # comment\n");
+        assert_eq!(
+            hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            vec!["web"]
+        );
     }
 
     #[test]
