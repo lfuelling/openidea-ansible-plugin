@@ -472,9 +472,8 @@ fn current_word(text: &str, offset: usize) -> (usize, usize) {
 
 /// Column of a scanned key. Unlike `KeyLine::indent`, this includes the `- `
 /// list marker so sibling keys of a list item share one indentation level.
-fn key_column(starts: &[usize], key: &yaml_scan::KeyLine) -> usize {
-    key.key_start
-        .saturating_sub(starts.get(key.line).copied().unwrap_or(0))
+fn key_column(_starts: &[usize], key: &yaml_scan::KeyLine) -> usize {
+    key.column
 }
 
 /// The module whose parameters surround `offset`, if any.
@@ -493,14 +492,46 @@ fn is_data_mapping_key(name: &str) -> bool {
             | "loop_control"
             | "module_defaults"
             | "defaults"
+            | "set_fact"
     )
 }
 
-fn enclosing_module_key(
+fn current_line_column(text: &str, starts: &[usize], line: usize) -> usize {
+    let start = starts.get(line).copied().unwrap_or(text.len()).min(text.len());
+    let end = starts
+        .get(line + 1)
+        .map(|&next| next.saturating_sub(1).max(start))
+        .unwrap_or(text.len())
+        .min(text.len());
+    let bytes = &text.as_bytes()[start..end];
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    loop {
+        if i + 1 < bytes.len()
+            && bytes[i] == b'-'
+            && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
+        {
+            i += 1;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// The direct enclosing module for `offset`, whether the offset is inside
+/// any module scope (including nested module parameters), and whether it is
+/// inside a data mapping such as `vars:`.
+fn module_scope_at(
     text: &str,
     offset: usize,
     is_module_name: impl Fn(&str) -> bool,
-) -> Option<(String, usize, usize)> {
+) -> (Option<(String, usize, usize)>, bool, bool) {
     let starts = line_starts(text);
     let line = util::line_of(&starts, offset);
     let keys = yaml_scan::scan_keys(text);
@@ -527,12 +558,30 @@ fn enclosing_module_key(
         };
         stack.push((key, indent, module));
     }
-    stack
+    let current_indent = current_line_column(text, &starts, line);
+    while stack
+        .last()
+        .is_some_and(|(_, parent_indent, _)| current_indent <= *parent_indent)
+    {
+        stack.pop();
+    }
+    let inside_module = stack.iter().any(|(_, _, module)| module.is_some());
+    let in_data_mapping = stack
         .iter()
-        .rev()
-        .find_map(|(key, indent, module)| {
-            module.map(|name| (name.to_string(), *indent, key.line))
-        })
+        .any(|(key, _, module)| module.is_none() && is_data_mapping_key(&key.key));
+    let enclosing = stack
+        .last()
+        .and_then(|(key, indent, module)| module.map(|name| (name.to_string(), *indent, key.line)));
+    (enclosing, inside_module, in_data_mapping)
+}
+
+#[cfg(test)]
+fn enclosing_module_key(
+    text: &str,
+    offset: usize,
+    is_module_name: impl Fn(&str) -> bool,
+) -> Option<(String, usize, usize)> {
+    module_scope_at(text, offset, is_module_name).0
 }
 
 fn valid_module_name(name: &str) -> bool {
@@ -553,6 +602,19 @@ fn safe_path_arg(path: String) -> String {
     } else {
         path
     }
+}
+
+fn project_relative_target(root: &str, path: &str) -> Result<String, Error> {
+    let root = nav::normalize_path(root);
+    let candidate = if nav::is_absolute_path(path) {
+        nav::normalize_path(path)
+    } else {
+        nav::normalize_path(&format!("{}/{}", root.trim_end_matches('/'), path))
+    };
+    if !nav::within_project_root(&root, &candidate) {
+        return Err(Error::Invalid("path outside the project".into()));
+    }
+    Ok(util::display_path(&root, &candidate))
 }
 
 /// Whether a key looks like an Ansible module FQCN (`namespace.collection.module`),
@@ -646,16 +708,24 @@ fn yaml_folds(text: &str) -> Vec<FoldRange> {
     folds.into_iter().map(|(_, fold)| fold).collect()
 }
 
+fn is_task_context(path: &str) -> bool {
+    matches!(
+        yaml_scan::file_kind(path),
+        yaml_scan::FileKind::Playbook | yaml_scan::FileKind::Other
+    )
+}
+
 fn yaml_symbols(doc: &Document, registry: &modules::ModuleRegistry) -> Vec<DocumentSymbol> {
     let starts = line_starts(&doc.text);
+    let task_context = is_task_context(&doc.path);
     let mut out = Vec::new();
     for key in yaml_scan::scan_keys(&doc.text) {
-        if key.indent > 2 || out.len() >= 500 {
+        if key.column > 6 || out.len() >= 500 {
             continue;
         }
         let line_start = starts.get(key.line).copied().unwrap_or(0);
         let line_end = starts.get(key.line + 1).copied().unwrap_or(doc.text.len());
-        let module = registry.find(&key.key).is_some();
+        let module = task_context && registry.find(&key.key).is_some();
         out.push(DocumentSymbol {
             name: key.key.clone(),
             detail: if module {
@@ -700,7 +770,15 @@ fn is_injected_path_language(path: &str, language: &str) -> bool {
             || name == "inventory"
             || name.starts_with("inventory.");
     }
-    template
+    if template {
+        return true;
+    }
+    language.eq_ignore_ascii_case("yaml")
+        && path.contains("/templates/")
+        && !name.ends_with(".yml")
+        && !name.ends_with(".yaml")
+        && !name.ends_with(".json")
+        && !name.ends_with(".ini")
 }
 
 fn is_injected_document(doc: &Document) -> bool {
@@ -713,25 +791,24 @@ fn clear_missing_module_decorations(path: &str) {
 
 fn underlying_language(path: &str, text: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    let known = [
-        (".yml.j2", "yaml"),
-        (".yaml.j2", "yaml"),
-        (".yml.jinja", "yaml"),
-        (".yaml.jinja", "yaml"),
-        (".json.j2", "json"),
-        (".json.jinja", "json"),
-        (".ini.j2", "ini"),
-        (".cfg.j2", "ini"),
-        (".xml.j2", "xml"),
-        (".html.j2", "html"),
-        (".htm.j2", "html"),
-        (".md.j2", "markdown"),
-        (".py.j2", "python"),
-    ];
-    for (suffix, language) in known {
-        if name.ends_with(suffix) {
-            return Some(language.to_string());
-        }
+    let base = name
+        .strip_suffix(".jinja2")
+        .or_else(|| name.strip_suffix(".jinja"))
+        .or_else(|| name.strip_suffix(".j2"))
+        .unwrap_or(&name);
+    let extension = base.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    let known = match extension {
+        "yml" | "yaml" => Some("yaml"),
+        "json" => Some("json"),
+        "ini" | "cfg" => Some("ini"),
+        "xml" => Some("xml"),
+        "html" | "htm" => Some("html"),
+        "md" => Some("markdown"),
+        "py" => Some("python"),
+        _ => None,
+    };
+    if let Some(language) = known {
+        return Some(language.to_string());
     }
     // Templates without a telling suffix: guess YAML when the static text looks like YAML.
     let outside = jinja::outside(text, &jinja::spans(text));
@@ -781,26 +858,26 @@ fn inventory_highlights(text: &str) -> Vec<Token> {
         let start = offset;
         let end = offset + line.len();
         offset = end + 1;
-        let trimmed = line.trim_start();
-        let lead = line.len() - trimmed.len();
+        let code = util::strip_ini_comment(line);
+        let trimmed = code.trim();
+        let lead = code.len() - code.trim_start().len();
         if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('#') || trimmed.starts_with(';') {
-            out.push(Token {
-                range: start + lead..end,
-                kind: Highlight::Comment,
-            });
+            let comment = line.trim_start();
+            if !comment.is_empty() {
+                let comment_lead = line.len() - comment.len();
+                out.push(Token {
+                    range: start + comment_lead..end,
+                    kind: Highlight::Comment,
+                });
+            }
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             out.push(Token {
-                range: start + lead..end,
+                range: start + lead..start + lead + trimmed.len(),
                 kind: Highlight::Keyword,
             });
-            continue;
-        }
-        if let Some(eq) = line.find('=') {
+        } else if let Some(eq) = code.find('=') {
             let key_start = start + lead;
             let key_end = start + eq;
             out.push(Token {
@@ -808,17 +885,29 @@ fn inventory_highlights(text: &str) -> Vec<Token> {
                 kind: Highlight::Property,
             });
             let value_start = start + eq + 1;
-            if value_start < end {
+            let value_end = start + code.trim_end().len();
+            if value_start < value_end {
                 out.push(Token {
-                    range: value_start..end,
+                    range: value_start..value_end,
                     kind: Highlight::String,
                 });
             }
         }
         for span in jinja::spans(line) {
+            if span.start >= code.len() {
+                continue;
+            }
+            let span_end = span.end.min(code.len());
             out.push(Token {
-                range: start + span.start..start + span.end,
+                range: start + span.start..start + span_end,
                 kind: Highlight::Variable,
+            });
+        }
+        let rest = line[code.len()..].trim();
+        if !rest.is_empty() && rest.starts_with('#') {
+            out.push(Token {
+                range: start + code.len()..end,
+                kind: Highlight::Comment,
             });
         }
     }
@@ -942,6 +1031,9 @@ impl AnsiblePlugin {
         allow_slow: bool,
     ) -> Option<modules::ModuleDoc> {
         let lower = key.to_ascii_lowercase();
+        if let Some(doc) = self.doc_cache.get(&lower) {
+            return Some(doc.clone());
+        }
         let builtins;
         let registry = match self.cache.as_ref() {
             Some(cache) => &cache.modules,
@@ -952,9 +1044,6 @@ impl AnsiblePlugin {
         };
         if let Some(doc) = registry.find(key).cloned() {
             return Some(doc);
-        }
-        if let Some(doc) = self.doc_cache.get(&lower) {
-            return Some(doc.clone());
         }
         if self
             .installed_modules
@@ -982,8 +1071,10 @@ impl AnsiblePlugin {
         self.doc_cache.insert(key.to_ascii_lowercase(), doc.clone());
         self.doc_cache
             .insert(doc.fqcn.to_ascii_lowercase(), doc.clone());
-        self.doc_cache
-            .insert(doc.name.to_ascii_lowercase(), doc.clone());
+        if doc.fqcn.to_ascii_lowercase().starts_with("ansible.builtin.") {
+            self.doc_cache
+                .insert(doc.name.to_ascii_lowercase(), doc.clone());
+        }
         doc
     }
 
@@ -1049,11 +1140,13 @@ impl AnsiblePlugin {
     fn ensure_cache(&mut self, project: &Project, refresh: bool) -> Result<(), Error> {
         let root = project.root()?;
         let generation = project.generation().unwrap_or(0);
-        let root_changed = self
-            .cache
-            .as_ref()
-            .is_some_and(|c| c.root != root);
-        if root_changed {
+        let root_changed = self.cache.as_ref().is_some_and(|c| c.root != root);
+        let installed_root_changed = self
+            .installed_modules_root
+            .as_deref()
+            .is_some_and(|installed_root| installed_root != root);
+        if root_changed || installed_root_changed {
+            self.cache = None;
             self.clear_installed_modules();
             self.doc_cache.clear();
         }
@@ -1065,6 +1158,7 @@ impl AnsiblePlugin {
         {
             return Ok(());
         }
+        self.cache = None;
         let structure = Structure::detect(project)?;
         let max = host::setting_number("ansible.index.maxFiles")
             .unwrap_or(2000.0)
@@ -1091,15 +1185,10 @@ impl AnsiblePlugin {
         }
         let mut inventory_files = structure.inventories.clone();
         for path in &structure.yaml_files {
-            let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-            if name == "hosts.yml"
-                || name == "hosts.yaml"
-                || name.starts_with("inventory.")
-                || path.contains("/inventory/")
+            if yaml_scan::file_kind(path) == yaml_scan::FileKind::Inventory
+                && !inventory_files.contains(path)
             {
-                if !inventory_files.contains(path) {
-                    inventory_files.push(path.clone());
-                }
+                inventory_files.push(path.clone());
             }
         }
         let mut inventory = Vec::new();
@@ -1298,6 +1387,7 @@ impl AnsiblePlugin {
         &self,
         module: &modules::ModuleDoc,
         param_name: &str,
+        prefix: &str,
     ) -> Vec<CompletionItem> {
         let Some(param) = module.param(param_name) else {
             return Vec::new();
@@ -1306,6 +1396,12 @@ impl AnsiblePlugin {
         param
             .choices
             .iter()
+            .filter(|choice| {
+                prefix.is_empty()
+                    || choice
+                        .to_ascii_lowercase()
+                        .starts_with(&prefix.to_ascii_lowercase())
+            })
             .map(|choice| {
                 let mut item = CompletionItem::new(choice, CompletionKind::EnumMember);
                 item.detail = Some(format!("{} choice", param.name));
@@ -1321,7 +1417,7 @@ impl AnsiblePlugin {
             .unwrap_or_else(|| "ansible-lint".to_string());
         let mut args = vec!["-f".to_string(), "json".to_string()];
         if let Some(target) = &target {
-            let target = util::display_path(&root, target);
+            let target = project_relative_target(&root, target)?;
             if !target.is_empty() {
                 args.push(safe_path_arg(target));
             }
@@ -1543,7 +1639,11 @@ impl Plugin for AnsiblePlugin {
                     .or_else(|| ctx.editor().map(|e| e.path()))
                     .ok_or_else(|| Error::Invalid("select a playbook first".into()))?;
                 let root = project.root()?;
-                let rel = safe_path_arg(util::display_path(&root, &path));
+                let rel = project_relative_target(&root, &path)?;
+                if rel.is_empty() {
+                    return Err(Error::Invalid("select a playbook file first".into()));
+                }
+                let rel = safe_path_arg(rel);
                 let command = HostCommand::new("ansible-playbook").arg(&rel);
                 host::open_terminal_session_in(
                     "ansible-playbook",
@@ -1591,14 +1691,54 @@ impl Plugin for AnsiblePlugin {
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
-            if matches!(event, Event::ProjectClosed(_)) {
-                self.clear_vault_passwords();
-                self.pending_vault = None;
-                self.cache = None;
-                self.clear_installed_modules();
-                self.doc_cache.clear();
-                self.lint_paths.clear();
-                let _ = host::output_clear("Ansible Vault");
+            if let Event::ProjectClosed(root) = event {
+                let normalized = nav::normalize_path(root);
+                let matches_root = |path: &str| nav::within_project_root(&normalized, path);
+                let cache_matches = self
+                    .cache
+                    .as_ref()
+                    .is_some_and(|cache| nav::normalize_path(&cache.root) == normalized);
+                let installed_matches = self
+                    .installed_modules_root
+                    .as_deref()
+                    .is_some_and(|installed| nav::normalize_path(installed) == normalized);
+                let vault_paths: Vec<String> = self
+                    .vault_passwords
+                    .keys()
+                    .filter(|path| matches_root(path))
+                    .cloned()
+                    .collect();
+                for path in vault_paths {
+                    self.remove_vault_password(&path);
+                }
+                if self
+                    .pending_vault
+                    .as_ref()
+                    .is_some_and(|pending| matches_root(&pending.path))
+                {
+                    self.pending_vault = None;
+                }
+                let lint_under: Vec<String> = self
+                    .lint_paths
+                    .iter()
+                    .filter(|path| matches_root(path))
+                    .cloned()
+                    .collect();
+                for path in lint_under {
+                    let _ = host::publish_diagnostics(&path, &[]);
+                    self.lint_paths.remove(&path);
+                }
+                if cache_matches {
+                    self.cache = None;
+                    self.doc_cache.clear();
+                    self.clear_installed_modules();
+                } else if installed_matches {
+                    self.clear_installed_modules();
+                    self.doc_cache.clear();
+                }
+                if cache_matches || installed_matches {
+                    let _ = host::output_clear("Ansible Vault");
+                }
                 continue;
             }
             if let Event::Other { kind, data } = event
@@ -1884,6 +2024,7 @@ impl Providers for AnsiblePlugin {
         // Make the module registry available before borrowing it below.
         let _ = self.index_for_path(&doc.path);
         let jinja = jinja::in_block(&doc.text, offset);
+        let task_context = is_task_context(&doc.path);
         let dash = before.trim_start().starts_with("- ") && !before.contains(':');
         let colonish = before.trim().ends_with(':') || before.contains(':');
         let after_colon = before.contains(':');
@@ -1896,8 +2037,8 @@ impl Providers for AnsiblePlugin {
             Choices(modules::ModuleDoc, String),
             Module,
         }
-        let module_key = if jinja {
-            None
+        let (module_key, inside_module, in_data_mapping) = if jinja || !task_context {
+            (None, false, false)
         } else {
             let builtins;
             let registry = match self.cache.as_ref() {
@@ -1908,7 +2049,7 @@ impl Providers for AnsiblePlugin {
                 }
             };
             let installed = self.installed_modules.as_ref();
-            enclosing_module_key(&doc.text, offset, |name| {
+            module_scope_at(&doc.text, offset, |name| {
                 registry.find(name).is_some()
                     || installed
                         .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
@@ -1918,7 +2059,7 @@ impl Providers for AnsiblePlugin {
         let module_doc = module_key.as_ref().and_then(|(key, _, _)| {
             self.module_doc_for_key(key, project.as_ref(), false)
         });
-        let choice = if jinja {
+        let choice = if jinja || !task_context {
             Choice::Variable
         } else if let Some((_, module_indent, module_line)) = module_key {
             if let Some(module) = module_doc {
@@ -1940,6 +2081,8 @@ impl Providers for AnsiblePlugin {
             } else {
                 Choice::Variable
             }
+        } else if inside_module || in_data_mapping {
+            Choice::Variable
         } else if dash || !colonish {
             Choice::Module
         } else {
@@ -1950,7 +2093,9 @@ impl Providers for AnsiblePlugin {
             Choice::Parameter(module, module_indent, module_line) => {
                 self.parameter_completions(doc, &module, module_indent, module_line, offset, prefix)
             }
-            Choice::Choices(module, param) => self.parameter_choice_completions(&module, &param),
+            Choice::Choices(module, param) => {
+                self.parameter_choice_completions(&module, &param, prefix)
+            }
             Choice::Module => {
                 let builtins;
                 let registry = match self.cache.as_ref() {
@@ -1993,6 +2138,7 @@ impl Providers for AnsiblePlugin {
         let starts = line_starts(&doc.text);
         let offset = util::offset(&doc.text, &starts, at);
         let line = util::line_of(&starts, offset);
+        let task_context = is_task_context(&doc.path);
         let project = host::project_of(&doc.path);
         if let Some(project) = &project {
             let _ = self.ensure_cache(project, false);
@@ -2006,7 +2152,8 @@ impl Providers for AnsiblePlugin {
                 &builtins
             }
         };
-        if let Some(href) = nav::host_ref_at(&doc.text, offset)
+        if task_context
+            && let Some(href) = nav::host_ref_at(&doc.text, offset)
             && let Some(cache) = cache
             && let Some(symbol) =
                 nav::find_inventory_symbol(&cache.inventory, &doc.path, &href.name)
@@ -2019,7 +2166,8 @@ impl Providers for AnsiblePlugin {
                 ),
             }];
         }
-        if let Some(role_ref) = nav::role_ref_at(&doc.text, offset)
+        if task_context
+            && let Some(role_ref) = nav::role_ref_at(&doc.text, offset)
             && let Some(cache) = cache
             && let Some(role) = nav::find_role(&cache.structure, &role_ref.name)
         {
@@ -2035,7 +2183,8 @@ impl Providers for AnsiblePlugin {
                 range: default_range(),
             }];
         }
-        if let Some(href) = nav::handler_ref_at(&doc.text, offset)
+        if task_context
+            && let Some(href) = nav::handler_ref_at(&doc.text, offset)
             && let Some(cache) = cache
             && let Some(handler) = nav::find_handler(&cache.handlers, &doc.path, &href.name)
         {
@@ -2047,7 +2196,8 @@ impl Providers for AnsiblePlugin {
                 ),
             }];
         }
-        if let Some(fref) = nav::file_ref_at(&doc.text, offset, registry)
+        if task_context
+            && let Some(fref) = nav::file_ref_at(&doc.text, offset, registry)
             && let (Some(project), Some(cache)) = (&project, cache)
             && let Some(target) = nav::resolve_file_ref(project, &cache.structure, &doc.path, &fref)
         {
@@ -2056,15 +2206,26 @@ impl Providers for AnsiblePlugin {
                 range: default_range(),
             }];
         }
+        let dotted = util::dotted_word_at(&doc.text, at);
         let name = jinja::ref_at(&doc.text, offset)
             .map(|r| r.name)
-            .or_else(|| util::word_at(&doc.text, at).map(|(_, _, w)| w))
-            .or_else(|| util::dotted_word_at(&doc.text, at).map(|(_, _, w)| w));
+            .or_else(|| dotted.as_ref().map(|(_, _, w)| w.clone()))
+            .or_else(|| util::word_at(&doc.text, at).map(|(_, _, w)| w));
         let Some(name) = name else { return Vec::new() };
         let local_def = jinja::def_at(&doc.text, offset);
         let doc_defs = document_defs(doc);
         let index = cache.map(|cache| &cache.index);
-        let defs = lookup_all(index, &doc_defs, &name);
+        let mut defs = lookup_all(index, &doc_defs, &name);
+        if defs.is_empty()
+            && name.contains('.')
+            && let Some((start, end, _)) = &dotted
+            && yaml_scan::jinja_expression_ranges(&doc.text)
+                .iter()
+                .any(|(range_start, range_end)| *range_start <= *start && *end <= *range_end)
+        {
+            let base = name.split('.').next().unwrap_or(&name);
+            defs = lookup_all(index, &doc_defs, base);
+        }
         if let Some(def) = nearest_var_def(&doc.path, line, &defs) {
             return vec![Location {
                 path: def.path.clone(),
@@ -2106,6 +2267,7 @@ impl LanguageFeatures for AnsiblePlugin {
             }
         };
         let starts = line_starts(&doc.text);
+        let task_context = is_task_context(&doc.path);
         let doc_defs = document_defs(doc);
         let index = cache.map(|cache| &cache.index);
         let mut out = Vec::new();
@@ -2121,7 +2283,7 @@ impl LanguageFeatures for AnsiblePlugin {
                 }
             }
         }
-        if let (Some(project), Some(cache)) = (&project, cache) {
+        if task_context && let (Some(project), Some(cache)) = (&project, cache) {
             for file_ref in nav::file_refs(&doc.text, registry) {
                 if let Some(target) =
                     nav::resolve_file_ref(project, &cache.structure, &doc.path, &file_ref)
@@ -2182,14 +2344,16 @@ impl LanguageFeatures for AnsiblePlugin {
                 }
             }
         }
-        for key in nav::module_call_keys(&doc.text, registry) {
-            if let Some(url) = module_docs_url(&key.key, registry) {
-                out.push(DocumentLink {
-                    range: range_at_with(doc, &starts, key.key_start, key.key_end),
-                    target: url,
-                });
-                if out.len() >= 2000 {
-                    break;
+        if task_context {
+            for key in nav::module_call_keys(&doc.text, registry) {
+                if let Some(url) = module_docs_url(&key.key, registry) {
+                    out.push(DocumentLink {
+                        range: range_at_with(doc, &starts, key.key_start, key.key_end),
+                        target: url,
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
                 }
             }
         }
@@ -2217,25 +2381,27 @@ impl LanguageFeatures for AnsiblePlugin {
                 }
             }
         }
-        for key in nav::module_default_keys(&doc.text) {
-            if let Some(url) = module_docs_url(&key.key, registry) {
-                out.push(DocumentLink {
-                    range: range_at_with(doc, &starts, key.key_start, key.key_end),
-                    target: url,
-                });
-                if out.len() >= 2000 {
-                    break;
+        if task_context {
+            for key in nav::module_default_keys(&doc.text) {
+                if let Some(url) = module_docs_url(&key.key, registry) {
+                    out.push(DocumentLink {
+                        range: range_at_with(doc, &starts, key.key_start, key.key_end),
+                        target: url,
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
                 }
             }
-        }
-        for module_ref in nav::action_module_refs(&doc.text) {
-            if let Some(url) = module_docs_url(&module_ref.name, registry) {
-                out.push(DocumentLink {
-                    range: range_at_with(doc, &starts, module_ref.start, module_ref.end),
-                    target: url,
-                });
-                if out.len() >= 2000 {
-                    break;
+            for module_ref in nav::action_module_refs(&doc.text) {
+                if let Some(url) = module_docs_url(&module_ref.name, registry) {
+                    out.push(DocumentLink {
+                        range: range_at_with(doc, &starts, module_ref.start, module_ref.end),
+                        target: url,
+                    });
+                    if out.len() >= 2000 {
+                        break;
+                    }
                 }
             }
         }
@@ -2394,15 +2560,15 @@ impl DiagnosticsProvider for AnsiblePlugin {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
         if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
             if vault::is_vault(&doc.text)
-                && !doc.text.lines().next().unwrap_or("").contains("AES256")
+                && let Some(error) = vault::header_error(&doc.text)
             {
+                let code = if error.contains("cipher") {
+                    "vault-cipher"
+                } else {
+                    "vault-header"
+                };
                 return vec![
-                    Diagnostic::new(
-                        default_range(),
-                        Severity::Error,
-                        "unsupported Ansible Vault cipher (expected AES256)",
-                    )
-                    .code("vault-cipher"),
+                    Diagnostic::new(default_range(), Severity::Error, error).code(code),
                 ];
             }
             return Vec::new();
@@ -2440,12 +2606,14 @@ impl DiagnosticsProvider for AnsiblePlugin {
         }
         let mut seen: HashSet<(String, usize)> = HashSet::new();
         for def in &doc_defs {
-            if !seen.insert((def.name.clone(), def.line)) {
+            if def.source == "template" || !seen.insert((def.name.clone(), def.line)) {
                 continue;
             }
             if doc_defs
                 .iter()
-                .filter(|d| d.name == def.name && d.line != def.line)
+                .filter(|d| {
+                    d.source != "template" && d.name == def.name && d.line != def.line
+                })
                 .count()
                 > 0
             {
@@ -2539,7 +2707,10 @@ impl HoverProvider for AnsiblePlugin {
         if let Some(project) = &project {
             let _ = self.ensure_cache(project, false);
         }
-        let enclosing_key = {
+        let task_context = is_task_context(&doc.path);
+        let (enclosing_key, inside_module, in_data_mapping) = if !task_context {
+            (None, false, false)
+        } else {
             let builtins;
             let registry = match self.cache.as_ref() {
                 Some(cache) => &cache.modules,
@@ -2549,7 +2720,7 @@ impl HoverProvider for AnsiblePlugin {
                 }
             };
             let installed = self.installed_modules.as_ref();
-            enclosing_module_key(&doc.text, offset, |name| {
+            module_scope_at(&doc.text, offset, |name| {
                 registry.find(name).is_some()
                     || installed
                         .is_some_and(|installed| installed.contains(&name.to_ascii_lowercase()))
@@ -2558,7 +2729,7 @@ impl HoverProvider for AnsiblePlugin {
         let enclosing_doc = enclosing_key
             .as_ref()
             .and_then(|(key, _, _)| self.module_doc_for_key(key, project.as_ref(), true));
-        let (module_candidate, param_candidate, inside_module) = {
+        let (module_candidate, param_candidate) = {
             let builtins;
             let registry = match self.cache.as_ref() {
                 Some(cache) => &cache.modules,
@@ -2604,7 +2775,7 @@ impl HoverProvider for AnsiblePlugin {
                     && task_module_calls.iter().any(|key| key.line == *module_line))
                 .then(|| module.fqcn.clone())
             });
-            (module_candidate, param_candidate, enclosing_doc.is_some())
+            (module_candidate, param_candidate)
         };
         if let Some(candidate) = module_candidate
             && let Some(module) = self.resolve_module_doc(&candidate, project.as_ref(), true)
@@ -2618,6 +2789,7 @@ impl HoverProvider for AnsiblePlugin {
             return Some(Hover::new(markdown).range(range_at_with(doc, &starts, start, end)));
         }
         if !inside_module
+            && !in_data_mapping
             && is_key_range(&doc.text, start, end)
             && matches!(
                 yaml_scan::file_kind(&doc.path),
@@ -2677,6 +2849,7 @@ impl SemanticTokens for AnsiblePlugin {
         }
         // (start, end, kind, modifiers, priority): higher priority wins on a shared range.
         let starts = line_starts(&doc.text);
+        let task_context = is_task_context(&doc.path);
         let mut raw: Vec<(usize, usize, TokenKind, Vec<TokenModifier>, u8)> = Vec::new();
         if is_vault_language(&doc.language) || vault::is_vault(&doc.text) {
             let mut offset = 0;
@@ -2758,30 +2931,51 @@ impl SemanticTokens for AnsiblePlugin {
                 {
                     stack.pop();
                 }
-                let enclosing = stack.iter().rev().find_map(|(_, module, _)| *module);
+                let enclosing = stack.last().and_then(|(_, module, _)| *module);
+                let inside_module = stack.iter().any(|(_, module, _)| module.is_some());
                 let in_data_mapping = stack
                     .iter()
                     .any(|(_, module, name)| module.is_none() && is_data_mapping_key(name));
                 let mut module_here = None;
-                if let Some(module) = enclosing {
-                    if module.name == "set_fact" {
+                if task_context {
+                    if let Some(module) = enclosing {
+                        if module.name == "set_fact" {
+                            raw.push((
+                                key.key_start,
+                                key.key_end,
+                                TokenKind::Variable,
+                                vec![TokenModifier::Definition],
+                                2,
+                            ));
+                        } else if module.param(&key.key).is_some() {
+                            raw.push((
+                                key.key_start,
+                                key.key_end,
+                                TokenKind::Property,
+                                vec![],
+                                1,
+                            ));
+                        }
+                    } else if !inside_module
+                        && !in_data_mapping
+                        && let Some(module) = registry.find(&key.key)
+                    {
+                        // Module names are painted yellow by the syntax-decorations
+                        // provider; a semantic Function token would override that
+                        // with the theme's function-call colour.
+                        module_here = Some(module);
+                    } else if !inside_module
+                        && !in_data_mapping
+                        && keywords::find(&key.key).is_some()
+                    {
                         raw.push((
                             key.key_start,
                             key.key_end,
-                            TokenKind::Variable,
-                            vec![TokenModifier::Definition],
-                            2,
+                            TokenKind::Keyword,
+                            vec![],
+                            1,
                         ));
-                    } else if module.param(&key.key).is_some() {
-                        raw.push((key.key_start, key.key_end, TokenKind::Property, vec![], 1));
                     }
-                } else if !in_data_mapping && let Some(module) = registry.find(&key.key) {
-                    // Module names are painted yellow by the syntax-decorations
-                    // provider; a semantic Function token would override that
-                    // with the theme's function-call colour.
-                    module_here = Some(module);
-                } else if keywords::find(&key.key).is_some() {
-                    raw.push((key.key_start, key.key_end, TokenKind::Keyword, vec![], 1));
                 }
                 stack.push((indent, module_here, key.key.as_str()));
             }
@@ -2792,14 +2986,19 @@ impl SemanticTokens for AnsiblePlugin {
                     let start = offset;
                     offset += line.len() + 1;
                     let code = util::strip_ini_comment(line);
-                    let trimmed = code.trim_start();
+                    let trimmed = code.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let lead = code.len() - trimmed.len();
-                    let code_end = start + code.len();
+                    let lead = code.len() - code.trim_start().len();
                     if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                        raw.push((start + lead, code_end, TokenKind::Namespace, vec![], 2));
+                        raw.push((
+                            start + lead,
+                            start + lead + trimmed.len(),
+                            TokenKind::Namespace,
+                            vec![],
+                            2,
+                        ));
                     } else if let Some(eq) = code.find('=') {
                         raw.push((start + lead, start + eq, TokenKind::Property, vec![], 1));
                     }
@@ -3114,6 +3313,7 @@ impl SyntaxDecorations for AnsiblePlugin {
             }
         };
         let starts = line_starts(&text);
+        let task_context = is_task_context(&doc.path);
         let keys = yaml_scan::scan_keys(&text);
         let mut stack: Vec<(usize, bool, &str)> = Vec::new();
         let mut marks = Vec::new();
@@ -3130,8 +3330,8 @@ impl SyntaxDecorations for AnsiblePlugin {
             let in_data_mapping = stack
                 .iter()
                 .any(|(_, is_module, name)| !*is_module && is_data_mapping_key(name));
-            let known_module = self.module_known(&key.key, registry);
-            let fqcn = is_module_fqcn(&key.key);
+            let known_module = task_context && self.module_known(&key.key, registry);
+            let fqcn = task_context && is_module_fqcn(&key.key);
             let is_module = !inside_module && !in_data_mapping && (known_module || fqcn);
             if is_module {
                 let (dark, light) = if known_module {
@@ -3140,7 +3340,7 @@ impl SyntaxDecorations for AnsiblePlugin {
                     (MODULE_MISSING_DARK, MODULE_MISSING_LIGHT)
                 };
                 let module_range = util::range(&text, &starts, key.key_start, key.key_end);
-                marks.push(SyntaxMark::colored(module_range.clone(), dark, light));
+                marks.push(SyntaxMark::colored(module_range, dark, light));
                 if let Some(colon) = key_colon_offset(&text, key) {
                     marks.push(SyntaxMark::colored(
                         util::range(&text, &starts, colon, colon + 1),
@@ -3227,7 +3427,7 @@ impl SyntaxProvider for AnsiblePlugin {
                 let start = offset;
                 let end = offset + line.len();
                 offset = end + 1;
-                let trimmed = line.trim();
+                let trimmed = util::strip_ini_comment(line).trim();
                 if trimmed.starts_with('[') && trimmed.ends_with(']') {
                     out.push(Symbol {
                         name: trimmed[1..trimmed.len() - 1].to_string(),
@@ -4333,6 +4533,118 @@ mod tests {
         let locs = Providers::definition(&mut plugin, &doc, Position::new(1, 16));
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, "/p/playbooks/roles/web/defaults/main.yml");
+    }
+
+    #[test]
+    fn nested_module_parameters_do_not_leak_module_context() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        let text = "- copy:\n    extra:\n      mode: 0644\n      when: true\n";
+        let doc = editor(text);
+        assert!(
+            HoverProvider::hover(&mut plugin, &doc, position_of(text, "mode")).is_none(),
+            "nested data key must not show the copy module parameter"
+        );
+        let tokens = SemanticTokens::semantic_tokens(&mut plugin, &doc);
+        let starts = line_starts(text);
+        let kind_at = |needle: &str| {
+            let offset = text.find(needle).unwrap() + needle.len() / 2;
+            tokens.iter().find_map(|t| {
+                let start = util::offset(&doc.text, &starts, t.range.start);
+                let end = util::offset(&doc.text, &starts, t.range.end);
+                (start <= offset && offset < end).then_some(t.kind)
+            })
+        };
+        assert_ne!(kind_at("mode"), Some(TokenKind::Property));
+        assert_ne!(kind_at("when"), Some(TokenKind::Keyword));
+        let completion = Providers::completion(&mut plugin, &doc, Position::new(2, 10), None);
+        assert!(
+            !completion.iter().any(|item| item.label == "dest"),
+            "nested data key completion must not suggest copy parameters"
+        );
+    }
+
+    #[test]
+    fn cached_module_docs_take_precedence_for_parameter_hover() {
+        let _mock = MockHost::install();
+        let mut plugin = AnsiblePlugin::default();
+        plugin.cache_module_doc(
+            "copy",
+            modules::ModuleDoc {
+                name: "copy".into(),
+                fqcn: "ansible.builtin.copy".into(),
+                summary: "Fresh summary".into(),
+                description: String::new(),
+                params: vec![modules::ParamDoc {
+                    name: "dest".into(),
+                    description: "Fresh destination docs.".into(),
+                    required: true,
+                    ..Default::default()
+                }],
+                source: Some("ansible-doc".into()),
+            },
+        );
+        let text = "- copy:\n    dest: /tmp/x\n";
+        let doc = editor(text);
+        let hover = HoverProvider::hover(&mut plugin, &doc, position_of(text, "dest")).unwrap();
+        assert!(hover.markdown.contains("Fresh destination docs."));
+    }
+
+    #[test]
+    fn jinja_template_language_injection_supports_all_suffixes() {
+        let mut plugin = AnsiblePlugin::default();
+        for (path, language, text) in [
+            ("/p/templates/site.yml.jinja2", "yaml", "name: demo\n{{ x }}\n"),
+            ("/p/templates/index.html.jinja2", "html", "<p>{{ x }}</p>\n"),
+            ("/p/templates/config.ini.jinja", "ini", "a=1\n{{ x }}\n"),
+        ] {
+            let doc = Document {
+                path: path.into(),
+                language: "jinja".into(),
+                version: 1,
+                text: text.into(),
+            };
+            let injections = Injections::injections(&mut plugin, &doc);
+            assert!(
+                injections.iter().any(|i| i.language == language),
+                "missing {language} injection for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_highlights_do_not_treat_comments_as_assignments() {
+        let mut plugin = AnsiblePlugin::default();
+        let text = "host1 # foo=bar\n[web] # group\n";
+        let tokens = SyntaxProvider::highlights(&mut plugin, "ansible-inventory", text);
+        let texts: Vec<_> = tokens
+            .iter()
+            .map(|token| &text[token.range.clone()])
+            .collect();
+        assert!(texts.iter().any(|text| *text == "# foo=bar"));
+        assert!(!tokens.iter().any(|token| {
+            matches!(token.kind, Highlight::Property | Highlight::String)
+                && text[token.range.clone()].contains("foo=")
+        }));
+        assert!(texts.iter().any(|text| *text == "[web]"));
+        assert!(texts.iter().any(|text| *text == "# group"));
+        let outline = SyntaxProvider::outline(&mut plugin, "ansible-inventory", text);
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].name, "web");
+    }
+
+    #[test]
+    fn definition_resolves_bare_dotted_reference_root() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/group_vars/all.yml", "foo: 1\n");
+        let mut plugin = AnsiblePlugin::default();
+        let text = "when: foo.bar\n";
+        let doc = editor(text);
+        let locs = Providers::definition(&mut plugin, &doc, position_of(text, "bar"));
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "/p/group_vars/all.yml");
     }
 
     #[test]

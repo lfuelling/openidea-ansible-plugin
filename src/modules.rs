@@ -916,6 +916,42 @@ fn inline_code(text: &str) -> String {
     }
 }
 
+fn find_markup_close(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from.min(bytes.len());
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b')' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unescape_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(next @ (')' | '\\')) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn clean_ansible_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -924,33 +960,39 @@ fn clean_ansible_text(text: &str) -> String {
     let mut no_more_closers = false;
     while i < text.len() {
         let rest = &text[i..];
-        let marker = rest.chars().next().filter(|ch| {
-            matches!(
-                ch,
-                'M' | 'C' | 'I' | 'B' | 'V' | 'U' | 'L' | 'P' | 'R'
-            )
-        });
-        let at_boundary =
-            prev.is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+        let marker = if rest.starts_with("RV(") {
+            Some("RV")
+        } else {
+            rest.chars()
+                .next()
+                .filter(|ch| {
+                    matches!(
+                        ch,
+                        'M' | 'C' | 'I' | 'B' | 'V' | 'U' | 'L' | 'P' | 'R' | 'O' | 'E'
+                    )
+                })
+                .filter(|_| rest.chars().nth(1) == Some('('))
+                .map(|ch| &rest[..ch.len_utf8()])
+        };
+        let at_boundary = prev.is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
         if let Some(marker) = marker
             && at_boundary
-            && rest[marker.len_utf8()..].starts_with('(')
         {
-            let inner_start = i + marker.len_utf8() + 1;
+            let inner_start = i + marker.len() + 1;
             if !no_more_closers && next_close.is_none_or(|pos| pos < inner_start) {
-                next_close = text[inner_start..].find(')').map(|pos| inner_start + pos);
+                next_close = find_markup_close(text, inner_start);
                 if next_close.is_none() {
                     no_more_closers = true;
                 }
             }
             if let Some(close) = next_close.filter(|&pos| pos >= inner_start) {
-                let inner = &text[inner_start..close];
+                let inner = unescape_markup(&text[inner_start..close]);
                 match marker {
-                    'M' | 'C' => out.push_str(&inline_code(inner)),
-                    'I' => out.push_str(&format!("*{}*", escape_markdown_text(inner))),
-                    'B' => out.push_str(&format!("**{}**", escape_markdown_text(inner))),
-                    'V' | 'U' => out.push_str(&escape_markdown_text(inner)),
-                    'L' => {
+                    "M" | "C" | "O" | "E" | "RV" => out.push_str(&inline_code(&inner)),
+                    "I" => out.push_str(&format!("*{}*", escape_markdown_text(&inner))),
+                    "B" => out.push_str(&format!("**{}**", escape_markdown_text(&inner))),
+                    "V" | "U" => out.push_str(&escape_markdown_text(&inner)),
+                    "L" => {
                         if let Some((label, url)) = inner.split_once(',') {
                             let label = escape_markdown_text(label.trim());
                             if let Some(url) = safe_doc_url(url) {
@@ -965,18 +1007,18 @@ fn clean_ansible_text(text: &str) -> String {
                                 }
                             }
                         } else {
-                            out.push_str(&escape_markdown_text(inner));
+                            out.push_str(&escape_markdown_text(&inner));
                         }
                     }
-                    'P' => {
-                        let word = inner.split('#').next().unwrap_or(inner).trim();
+                    "P" => {
+                        let word = inner.split('#').next().unwrap_or(&inner).trim();
                         out.push_str(&inline_code(word));
                     }
-                    'R' => {
-                        let word = inner.split(',').next().unwrap_or(inner).trim();
+                    "R" => {
+                        let word = inner.split(',').next().unwrap_or(&inner).trim();
                         out.push_str(&inline_code(word));
                     }
-                    _ => out.push_str(&escape_markdown_text(inner)),
+                    _ => out.push_str(&escape_markdown_text(&inner)),
                 }
                 i = close + 1;
                 prev = Some(')');
@@ -1141,7 +1183,7 @@ impl ModuleDoc {
                     .unwrap_or_default();
                 let description_cut = ["ansible-option-choices", "ansible-option-default"]
                     .iter()
-                    .filter_map(|marker| second.find(marker))
+                    .filter_map(|marker| find_option_marker(second, marker))
                     .min()
                     .unwrap_or(second.len());
                 let description = html_text(
@@ -1155,25 +1197,34 @@ impl ModuleDoc {
                         .replace("Permalink to this option", "")
                         .trim(),
                 );
-                let choices = second
-                    .find("ansible-option-choices")
+                let choices = find_option_marker(second, "ansible-option-choices")
                     .map(|start| {
                         let rest = &second[start..];
                         let rest = rest.find('>').map(|p| &rest[p + 1..]).unwrap_or(rest);
-                        let end = rest
-                            .find("ansible-option-default")
-                            .unwrap_or(rest.len());
+                        let end = [
+                            rest.find("</ul>").map(|pos| pos + 5),
+                            find_option_marker(rest, "ansible-option-default"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or(rest.len());
                         extract_html_list_items(&rest[..end])
                     })
                     .unwrap_or_default();
-                let default = second
-                    .find("ansible-option-default")
+                let default = find_option_marker(second, "ansible-option-default")
                     .map(|start| {
                         let rest = &second[start..];
                         let rest = rest.find('>').map(|p| &rest[p + 1..]).unwrap_or(rest);
-                        let end = rest
-                            .find("ansible-option-choices")
-                            .unwrap_or(rest.len());
+                        let end = [
+                            rest.find("</p>"),
+                            rest.find("</td>"),
+                            find_option_marker(rest, "ansible-option-choices"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or(rest.len());
                         let text = html_text(&rest[..end]);
                         text.strip_prefix("Default:")
                             .unwrap_or(&text)
@@ -1206,6 +1257,19 @@ impl ModuleDoc {
     }
 }
 
+fn find_option_marker(text: &str, marker: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(offset) = text[search..].find(marker) {
+        let pos = search + offset;
+        let after = text.as_bytes().get(pos + marker.len()).copied();
+        if !matches!(after, Some(b) if b == b'-' || b == b'_' || b.is_ascii_alphanumeric()) {
+            return Some(pos);
+        }
+        search = pos + marker.len();
+    }
+    None
+}
+
 fn extract_html_list_items(fragment: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = fragment;
@@ -1218,7 +1282,8 @@ fn extract_html_list_items(fragment: &str) -> Vec<String> {
         let Some(close) = content.find("</li>") else {
             break;
         };
-        let text = html_text(&content[..close]);
+        let text = html_text(&content[..close]).replace("← (default)", "");
+        let text = text.trim().to_string();
         if !text.is_empty() {
             out.push(text);
         }
@@ -1488,7 +1553,8 @@ fn yaml_field_text(text: &str, key: &yaml_scan::KeyLine) -> String {
         return unquote_yaml_scalar(&key.value);
     }
     let lines: Vec<&str> = text.lines().collect();
-    let mut items = Vec::new();
+    let mut items: Vec<String> = Vec::new();
+    let mut current: Option<(String, usize)> = None;
     for line in lines.iter().skip(key.line + 1) {
         let code = crate::util::strip_comment(line);
         let trimmed = code.trim();
@@ -1496,28 +1562,94 @@ fn yaml_field_text(text: &str, key: &yaml_scan::KeyLine) -> String {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
+        let leading = code.trim_start();
+        let is_item = leading.starts_with("- ");
+        if is_item {
+            if indent < key.indent {
+                break;
+            }
+            if let Some((item, _)) = current.take() {
+                items.push(item);
+            }
+            let item = leading.strip_prefix("- ").unwrap_or("").trim();
+            current = (!item.is_empty()).then(|| (unquote_yaml_scalar(item), indent));
+            continue;
+        }
+        if let Some((item, item_indent)) = current.as_mut() {
+            if indent > *item_indent {
+                item.push(' ');
+                item.push_str(trimmed);
+                continue;
+            }
+            let (item, _) = current.take().unwrap();
+            items.push(item);
+        }
         if indent <= key.indent {
             break;
         }
-        if let Some(item) = code.trim_start().strip_prefix("- ") {
-            let item = item.trim();
-            if !item.is_empty() {
-                items.push(unquote_yaml_scalar(item));
-            }
-        }
+    }
+    if let Some((item, _)) = current {
+        items.push(item);
     }
     items.join("\n\n")
 }
 
+fn split_flow_list(value: &str) -> Vec<String> {
+    let inner = value
+        .trim()
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(value);
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    quote = None;
+                }
+            } else if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b',' => {
+                let item = unquote_yaml_scalar(inner[start..i].trim());
+                if !item.is_empty() {
+                    out.push(item);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let item = unquote_yaml_scalar(inner[start..].trim());
+    if !item.is_empty() {
+        out.push(item);
+    }
+    out
+}
+
 fn yaml_field_list(text: &str, key: &yaml_scan::KeyLine) -> Vec<String> {
     if key.value.starts_with('[') {
-        return key
-            .value
-            .trim_matches(['[', ']'])
-            .split(',')
-            .map(|c| unquote_yaml_scalar(c.trim()))
-            .filter(|c| !c.is_empty())
-            .collect();
+        return split_flow_list(&key.value);
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut items = Vec::new();
@@ -1528,14 +1660,20 @@ fn yaml_field_list(text: &str, key: &yaml_scan::KeyLine) -> Vec<String> {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
-        if indent <= key.indent {
-            break;
-        }
-        if let Some(item) = code.trim_start().strip_prefix("- ") {
-            let item = unquote_yaml_scalar(item.trim());
+        let leading = code.trim_start();
+        let is_item = leading.starts_with("- ");
+        if is_item {
+            if indent < key.indent {
+                break;
+            }
+            let item = unquote_yaml_scalar(leading.strip_prefix("- ").unwrap_or("").trim());
             if !item.is_empty() {
                 items.push(item);
             }
+            continue;
+        }
+        if indent <= key.indent {
+            break;
         }
     }
     items
@@ -2042,5 +2180,56 @@ EXAMPLES = r'''
                 .render()
                 .contains("acme.tools.widget")
         );
+    }
+
+    #[test]
+    fn python_docs_support_indentless_lists_and_continuations() {
+        let source = r#"
+DOCUMENTATION = r'''
+module: widget
+short_description: Manage widgets
+options:
+  src:
+    description:
+    - Local path.
+      Continued line.
+    choices:
+    - "a,b"
+    - c
+    type: path
+'''
+"#;
+        let mut registry = ModuleRegistry::new();
+        registry.add_python_module(
+            "/p/ansible_collections/acme/tools/plugins/modules/widget.py",
+            source,
+            Some("acme.tools"),
+        );
+        let doc = registry.find("acme.tools.widget").unwrap();
+        let src = doc.param("src").unwrap();
+        assert_eq!(src.description, "Local path. Continued line.");
+        assert_eq!(src.choices, vec!["a,b", "c"]);
+    }
+
+    #[test]
+    fn ansible_markup_handles_options_env_return_values_and_escaped_parens() {
+        let cleaned = clean_ansible_text(
+            "Use O(src), E(HOME), RV(result), and V(a\\)b).",
+        );
+        assert!(cleaned.contains("`src`"));
+        assert!(cleaned.contains("`HOME`"));
+        assert!(cleaned.contains("`result`"));
+        assert!(cleaned.contains("a)b"));
+        assert!(!cleaned.contains("O("));
+        assert!(!cleaned.contains("RV("));
+    }
+
+    #[test]
+    fn online_html_choices_keep_default_marked_item() {
+        let html = r#"<html><head><title>ansible.builtin.copy module – Copy files — Ansible Community Documentation</title></head><body><section id="parameters"><table><tr class="row-odd"><td><div><p class="ansible-option-title"><strong>state</strong></p><p class="ansible-option-type-line"><span class="ansible-option-type">str</span></p></div></td><td><p>Desired state.</p><p class="ansible-option-choices">Choices:</p><ul class="simple"><li><p><code class="ansible-option-default-bold"><span class="pre">present</span></code> <span class="ansible-option-choices-default-mark">← (default)</span></p></li><li><p>absent</p></li></ul><p class="ansible-option-default">Default: present</p></td></tr></table></section></body></html>"#;
+        let doc = ModuleDoc::from_online_html("ansible.builtin.copy", html).unwrap();
+        let state = doc.param("state").unwrap();
+        assert_eq!(state.choices, vec!["present", "absent"]);
+        assert_eq!(state.default.as_deref(), Some("present"));
     }
 }

@@ -14,6 +14,9 @@ pub struct KeyLine {
     pub key_start: usize,
     pub key_end: usize,
     pub indent: usize,
+    /// Structural key column including list markers; inline flow keys in the
+    /// same mapping share one column.
+    pub column: usize,
     /// Trimmed value text (without a trailing comment).
     pub value: String,
     pub value_start: usize,
@@ -45,6 +48,7 @@ pub fn file_kind(path: &str) -> FileKind {
         FileKind::Vars
     } else if p.contains("/inventory/")
         || name == "hosts"
+        || name.starts_with("hosts.")
         || name == "inventory"
         || name.starts_with("inventory.")
         || name.ends_with(".ini")
@@ -96,6 +100,10 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
         if i >= bytes.len() {
             continue;
         }
+        if bytes[i] == b'|' || bytes[i] == b'>' {
+            block_indent = Some(indent);
+            continue;
+        }
         let quoted = bytes[i] == b'\'' || bytes[i] == b'"';
         let quote = if quoted { Some(bytes[i]) } else { None };
         if quoted {
@@ -125,6 +133,11 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
                 break;
             }
             i += 1;
+        }
+        if quoted {
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
         }
         if i >= bytes.len() || bytes[i] != b':' {
             continue;
@@ -163,16 +176,17 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
             key_start: line_offset + inner_start,
             key_end: line_offset + inner_end,
             indent,
+            column: key_start,
             value: value.clone(),
             value_start: line_offset + value_start,
             line: line_no,
         });
         if value.starts_with('|') || value.starts_with('>') {
-            block_indent = Some(indent);
+            block_indent = Some(key_start);
         }
         // Inline flow mappings: `vars: {a: 1, b: 2}`.
         if value.starts_with('{') {
-            inline_keys(code, line_offset, value_start, indent, line_no, &mut out);
+            inline_keys(code, line_offset, value_start, indent, key_start, line_no, &mut out);
         }
     }
     out
@@ -182,15 +196,70 @@ fn unquote_yaml(value: &str, quote: u8) -> String {
     if quote == b'\'' {
         return value.replace("''", "'");
     }
+    unescape_double_quoted(value)
+}
+
+pub(crate) fn unescape_double_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
+    let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            break;
+        };
+        match next {
+            '0' => out.push('\0'),
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            't' | '\t' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\u{b}'),
+            'f' => out.push('\u{c}'),
+            'r' => out.push('\r'),
+            'e' => out.push('\u{1b}'),
+            ' ' => out.push(' '),
+            '"' => out.push('"'),
+            '/' => out.push('/'),
+            '\\' => out.push('\\'),
+            'N' => out.push('\u{85}'),
+            '_' => out.push('\u{a0}'),
+            'L' => out.push('\u{2028}'),
+            'P' => out.push('\u{2029}'),
+            'x' | 'u' | 'U' => {
+                let digits = match next {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut hex = String::with_capacity(digits);
+                for _ in 0..digits {
+                    match chars.peek().copied() {
+                        Some(c) if c.is_ascii_hexdigit() => {
+                            hex.push(c);
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                if hex.len() == digits
+                    && let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                } else {
+                    out.push(next);
+                    out.push_str(&hex);
+                }
+            }
+            '\n' => {
+                while chars.peek().is_some_and(|ch| *ch == ' ' || *ch == '\t') {
+                    chars.next();
+                }
+            }
+            other => out.push(other),
         }
     }
     out
@@ -229,6 +298,7 @@ fn inline_keys(
     line_offset: usize,
     value_start: usize,
     indent: usize,
+    column: usize,
     line_no: usize,
     out: &mut Vec<KeyLine>,
 ) {
@@ -337,6 +407,7 @@ fn inline_keys(
                 key_start,
                 key_end,
                 indent: indent + 2,
+                column: column + 2,
                 value: value_trimmed.to_string(),
                 value_start: key_offset + colon + 1 + value_lead,
                 line: line_no,
@@ -389,40 +460,35 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
             }
         }
         FileKind::Inventory => {
-            out.extend(inventory_definitions(text));
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".yml") || lower.ends_with(".yaml") {
+                out.extend(yaml_inventory_definitions(text));
+            } else if lower.ends_with(".json") {
+                out.extend(json_inventory_definitions(text));
+            } else {
+                out.extend(inventory_definitions(text));
+            }
         }
         FileKind::Playbook | FileKind::Other => {
-            let column = |k: &KeyLine| {
-                let line_start = starts.get(k.line).copied().unwrap_or(0);
-                let prefix = &text[line_start..k.key_start.min(text.len())];
-                if prefix
-                    .bytes()
-                    .all(|b| b.is_ascii_whitespace() || b == b'-')
-                {
-                    k.key_start.saturating_sub(line_start)
-                } else {
-                    k.indent
-                }
-            };
             let mut regions: Vec<(usize, Option<usize>)> = Vec::new();
             let mut prompts: Vec<usize> = Vec::new();
             for k in &keys {
-                let col = column(k);
+                let col = k.column;
                 while prompts.last().is_some_and(|indent| col <= *indent) {
                     prompts.pop();
                 }
-                if !prompts.is_empty() && k.key == "name" && !k.value.is_empty() {
-                    push_def(
-                        &mut out,
-                        &starts,
-                        &k.value,
-                        k.value_start,
-                        k.value_start + k.value.len(),
-                    );
+                if !prompts.is_empty() && k.key == "name" {
+                    let end = k.value_start + k.value.len();
+                    if let Some((value, start, end)) =
+                        scalar_value_at(text, k.value_start, end)
+                    {
+                        push_def(&mut out, &starts, &value, start, end);
+                    }
                 }
                 while regions.last().is_some_and(|(indent, _)| col <= *indent) {
                     regions.pop();
                 }
+                let in_data = !regions.is_empty();
                 let in_vars = if let Some((_, child_indent)) = regions.last_mut() {
                     match child_indent {
                         None => {
@@ -437,21 +503,20 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                 if in_vars {
                     push_def(&mut out, &starts, &k.key, k.key_start, k.key_end);
                 }
+                if in_data {
+                    continue;
+                }
                 match k.key.as_str() {
                     "vars" | "defaults" => regions.push((col, None)),
                     "vars_prompt" => prompts.push(col),
                     "register" => {
-                        let name = k.value.split_whitespace().next().unwrap_or("");
-                        if !name.is_empty()
+                        let end = k.value_start + k.value.len();
+                        if let Some((name, start, end)) =
+                            scalar_value_at(text, k.value_start, end)
+                            && !name.is_empty()
                             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                         {
-                            push_def(
-                                &mut out,
-                                &starts,
-                                name,
-                                k.value_start,
-                                k.value_start + name.len(),
-                            );
+                            push_def(&mut out, &starts, &name, start, end);
                         }
                     }
                     "set_fact" => {
@@ -474,20 +539,19 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                             }
                         }
                     }
+                    "loop_var" => {
+                        let end = k.value_start + k.value.len();
+                        if let Some((value, start, end)) =
+                            scalar_value_at(text, k.value_start, end)
+                            && !value.is_empty()
+                            && value
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            push_def(&mut out, &starts, &value, start, end);
+                        }
+                    }
                     _ => {}
-                }
-                if k.key == "loop_var"
-                    && k.value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    push_def(
-                        &mut out,
-                        &starts,
-                        &k.value,
-                        k.value_start,
-                        k.value_start + k.value.len(),
-                    );
                 }
             }
         }
@@ -512,6 +576,99 @@ fn scalar_inner(text: &str, start: usize, end: usize) -> Option<(usize, usize)> 
     (s < e).then_some((s, e))
 }
 
+pub(crate) fn scalar_value_at(
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Option<(String, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    let mut quote = None;
+    if e - s >= 2
+        && (bytes[s] == b'"' || bytes[s] == b'\'')
+        && bytes[e - 1] == bytes[s]
+    {
+        quote = Some(bytes[s]);
+        s += 1;
+        e -= 1;
+    }
+    if s >= e {
+        return None;
+    }
+    let raw = &text[s..e];
+    let value = match quote {
+        Some(b'\'') => raw.replace("''", "'"),
+        Some(b'"') => unescape_double_quoted(raw),
+        _ => raw.to_string(),
+    };
+    Some((value, s, e))
+}
+
+fn flow_sequence_ranges(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut segment_start = start;
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < end && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                if let Some(range) = scalar_inner(text, segment_start, i) {
+                    out.push(range);
+                }
+                segment_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(range) = scalar_inner(text, segment_start, end) {
+        out.push(range);
+    }
+    out
+}
+
 fn value_ranges(
     text: &str,
     key: &KeyLine,
@@ -520,7 +677,14 @@ fn value_ranges(
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if !key.value.is_empty() {
-        if key.value.starts_with('[') || key.value.starts_with('{') {
+        if key.value.starts_with('[') && key.value.ends_with(']') {
+            return flow_sequence_ranges(
+                text,
+                key.value_start + 1,
+                key.value_start + key.value.len() - 1,
+            );
+        }
+        if key.value.starts_with('{') {
             return out;
         }
         let end = key.value_start + key.value.len();
@@ -564,7 +728,12 @@ pub fn jinja_expression_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let starts = crate::util::line_starts(text);
     let lines: Vec<&str> = text.split('\n').collect();
-    for key in scan_keys(text) {
+    let keys = scan_keys(text);
+    let data_flags = data_mapping_flags(text, &keys);
+    for (index, key) in keys.iter().enumerate() {
+        if data_flags[index] {
+            continue;
+        }
         let bare = matches!(
             key.key.as_str(),
             "when"
@@ -589,7 +758,7 @@ pub fn jinja_expression_ranges(text: &str) -> Vec<(usize, usize)> {
         if !bare {
             continue;
         }
-        for (start, end) in value_ranges(text, &key, &starts, &lines) {
+        for (start, end) in value_ranges(text, key, &starts, &lines) {
             let value = &text[start..end];
             if value.contains("{{") || value.contains("{%") || value.contains("{#") {
                 continue;
@@ -613,12 +782,19 @@ pub fn references(text: &str) -> Vec<VarRef> {
             line: crate::util::line_of(&starts, r.start),
         });
     }
-    for k in scan_keys(text) {
+    let keys = scan_keys(text);
+    let data_flags = data_mapping_flags(text, &keys);
+    for (index, k) in keys.iter().enumerate() {
         let bare = matches!(
             k.key.as_str(),
             "loop" | "with_items" | "with_list" | "when" | "until" | "changed_when" | "failed_when"
         );
-        if !bare || k.value.is_empty() || k.value.starts_with('{') || k.value.starts_with('[') {
+        if !bare
+            || data_flags[index]
+            || k.value.is_empty()
+            || k.value.starts_with('{')
+            || k.value.starts_with('[')
+        {
             continue;
         }
         if jinja::in_block(text, k.value_start) {
@@ -659,6 +835,294 @@ pub fn references(text: &str) -> Vec<VarRef> {
     out
 }
 
+fn is_data_mapping_key(name: &str) -> bool {
+    matches!(
+        name,
+        "vars"
+            | "vars_files"
+            | "vars_prompt"
+            | "environment"
+            | "args"
+            | "loop_control"
+            | "module_defaults"
+            | "defaults"
+            | "set_fact"
+    )
+}
+
+fn data_mapping_flags(_text: &str, keys: &[KeyLine]) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(keys.len());
+    let mut stack: Vec<(usize, Option<&str>)> = Vec::new();
+    for key in keys {
+        let col = key.column;
+        while stack
+            .last()
+            .is_some_and(|(indent, _)| col <= *indent)
+        {
+            stack.pop();
+        }
+        let in_data = stack.iter().any(|(_, name)| name.is_some());
+        flags.push(in_data);
+        let data = if in_data {
+            stack.last().and_then(|(_, name)| *name)
+        } else if is_data_mapping_key(&key.key) {
+            Some(key.key.as_str())
+        } else {
+            None
+        };
+        stack.push((col, data));
+    }
+    flags
+}
+
+fn yaml_inventory_definitions(text: &str) -> Vec<VarDef> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Role {
+        Group,
+        Vars,
+        Hosts,
+        Children,
+        Host,
+        Other,
+    }
+    let starts = crate::util::line_starts(text);
+    let keys = scan_keys(text);
+    let top_indent = keys.iter().map(|key| key.column).min().unwrap_or(0);
+    let mut stack: Vec<(usize, Role)> = Vec::new();
+    let mut out = Vec::new();
+    for key in &keys {
+        let indent = key.column;
+        while stack
+            .last()
+            .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
+        {
+            stack.pop();
+        }
+        let parent = stack.last().map(|(_, role)| *role);
+        let role = if parent == Some(Role::Vars) {
+            Role::Other
+        } else if indent == top_indent || parent == Some(Role::Children) {
+            Role::Group
+        } else if parent == Some(Role::Hosts) {
+            Role::Host
+        } else if parent == Some(Role::Group) {
+            match key.key.as_str() {
+                "vars" => Role::Vars,
+                "hosts" => Role::Hosts,
+                "children" => Role::Children,
+                _ => Role::Other,
+            }
+        } else {
+            Role::Other
+        };
+        if parent == Some(Role::Vars) || parent == Some(Role::Host) {
+            push_def(&mut out, &starts, &key.key, key.key_start, key.key_end);
+        }
+        stack.push((indent, role));
+    }
+    out
+}
+
+struct JsonKeyScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    i: usize,
+    positions: std::collections::HashMap<Vec<String>, (usize, usize)>,
+}
+
+impl<'a> JsonKeyScanner<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.bytes.len() && self.bytes[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn scan_string(&mut self) -> Option<(String, usize, usize)> {
+        if self.bytes.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        let start = self.i;
+        self.i += 1;
+        let inner_start = self.i;
+        let mut escaped = false;
+        while self.i < self.bytes.len() {
+            let b = self.bytes[self.i];
+            if escaped {
+                escaped = false;
+                self.i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                self.i += 1;
+                continue;
+            }
+            if b == b'"' {
+                let inner_end = self.i;
+                self.i += 1;
+                let raw = &self.text[start..self.i];
+                let value = serde_json::from_str::<String>(raw).unwrap_or_default();
+                return Some((value, inner_start, inner_end));
+            }
+            self.i += 1;
+        }
+        None
+    }
+
+    fn scan_value(&mut self, path: &mut Vec<String>) {
+        self.skip_ws();
+        let Some(&b) = self.bytes.get(self.i) else {
+            return;
+        };
+        match b {
+            b'{' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.bytes.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return;
+                }
+                loop {
+                    self.skip_ws();
+                    let Some((key, start, end)) = self.scan_string() else {
+                        return;
+                    };
+                    self.skip_ws();
+                    if self.bytes.get(self.i) == Some(&b':') {
+                        self.i += 1;
+                    } else {
+                        return;
+                    }
+                    path.push(key);
+                    self.positions.insert(path.clone(), (start, end));
+                    self.scan_value(path);
+                    path.pop();
+                    self.skip_ws();
+                    match self.bytes.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.bytes.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return;
+                }
+                let mut index = 0usize;
+                loop {
+                    path.push(format!("#{index}"));
+                    self.scan_value(path);
+                    path.pop();
+                    index += 1;
+                    self.skip_ws();
+                    match self.bytes.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            b'"' => {
+                self.scan_string();
+            }
+            _ => {
+                while self.i < self.bytes.len()
+                    && !matches!(self.bytes[self.i], b',' | b'}' | b']')
+                    && !self.bytes[self.i].is_ascii_whitespace()
+                {
+                    self.i += 1;
+                }
+            }
+        }
+    }
+}
+
+fn json_inventory_definitions(text: &str) -> Vec<VarDef> {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str(text) else {
+        return Vec::new();
+    };
+    let starts = crate::util::line_starts(text);
+    let mut scanner = JsonKeyScanner {
+        text,
+        bytes: text.as_bytes(),
+        i: 0,
+        positions: std::collections::HashMap::new(),
+    };
+    let mut path = Vec::new();
+    scanner.scan_value(&mut path);
+    let positions = scanner.positions;
+    let mut out = Vec::new();
+    let mut push_key = |path: &[String], name: &str| {
+        if let Some(&(start, end)) = positions.get(path) {
+            out.push(VarDef {
+                name: name.to_string(),
+                start,
+                end,
+                line: crate::util::line_of(&starts, start),
+            });
+        }
+    };
+    fn walk_group(
+        name: &str,
+        value: &serde_json::Value,
+        path: &mut Vec<String>,
+        push_key: &mut dyn FnMut(&[String], &str),
+    ) {
+        path.push(name.to_string());
+        if let Some(group) = value.as_object() {
+            if let Some(vars) = group.get("vars").and_then(|v| v.as_object()) {
+                path.push("vars".into());
+                for key in vars.keys() {
+                    path.push(key.clone());
+                    push_key(path, key);
+                    path.pop();
+                }
+                path.pop();
+            }
+            if let Some(hosts) = group.get("hosts").and_then(|v| v.as_object()) {
+                path.push("hosts".into());
+                for (host, value) in hosts {
+                    if let Some(vars) = value.as_object() {
+                        path.push(host.clone());
+                        for key in vars.keys() {
+                            path.push(key.clone());
+                            push_key(path, key);
+                            path.pop();
+                        }
+                        path.pop();
+                    }
+                }
+                path.pop();
+            }
+            if let Some(children) = group.get("children").and_then(|v| v.as_object()) {
+                path.push("children".into());
+                for (child, value) in children {
+                    walk_group(child, value, path, push_key);
+                }
+                path.pop();
+            }
+        }
+        path.pop();
+    }
+    for (name, value) in &root {
+        if name == "_meta" {
+            continue;
+        }
+        walk_group(name, value, &mut path, &mut push_key);
+    }
+    out
+}
+
 /// `key=value` definitions in an INI inventory (`[group:vars]`, host lines).
 pub fn inventory_definitions(text: &str) -> Vec<VarDef> {
     let mut out = Vec::new();
@@ -679,21 +1143,27 @@ pub fn inventory_definitions(text: &str) -> Vec<VarDef> {
         }
         let base = line_offset + (raw.len() - raw.trim_start().len());
         if vars_section {
-            if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
-                let key_start = base + raw[base - line_offset..].find(key).unwrap_or(0);
+            if let Some(eq) = line.find('=') {
+                let raw_key = &line[..eq];
+                let key = raw_key.trim();
+                let lead = raw_key.len() - raw_key.trim_start().len();
+                let key_start = base + lead;
                 push_def(&mut out, &starts, key, key_start, key_start + key.len());
-                let _ = value;
             }
         } else {
             // host ansible_host=... key=value pairs
+            let mut search = 0;
             for (i, part) in line.split_whitespace().enumerate() {
+                let Some(offset) = line[search..].find(part) else {
+                    continue;
+                };
+                let part_start = base + search + offset;
+                search += offset + part.len();
                 if i == 0 {
                     continue;
                 }
                 if let Some((key, _)) = part.split_once('=') {
-                    let key_start = base + raw[base - line_offset..].find(part).unwrap_or(0);
-                    push_def(&mut out, &starts, key, key_start, key_start + key.len());
+                    push_def(&mut out, &starts, key, part_start, part_start + key.len());
                 }
             }
         }
@@ -906,6 +1376,79 @@ mod tests {
         assert_eq!(
             keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
             vec!["vars", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn quoted_keys_allow_space_before_colon_and_decode_escapes() {
+        let text = "\"a\" : 1\n\"a\\tb\": 2\n\"\\u0061\": 3\n";
+        let keys = scan_keys(text);
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["a", "a\tb", "a"]
+        );
+    }
+
+    #[test]
+    fn nested_vars_and_task_keywords_do_not_define_extra_variables() {
+        let text = "vars:\n  config:\n    vars:\n      leaked: 1\n  register: out\n";
+        let defs = definitions(text, "/p/site.yml");
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["config", "register"]
+        );
+        let text = "vars_prompt:\n  - name: \"username\"\n- command: echo\n  register: \"out\"\n  loop_var: \"item\"\n";
+        let defs = definitions(text, "/p/site.yml");
+        let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"username"));
+        assert!(names.contains(&"out"));
+        assert!(names.contains(&"item"));
+        for def in &defs {
+            assert_eq!(&text[def.start..def.end], def.name);
+        }
+    }
+
+    #[test]
+    fn inventory_definitions_dispatch_by_format_and_keep_offsets() {
+        let yaml = "all:\n  vars:\n    http_port: 80\n  hosts:\n    web1:\n      ansible_host: 1.2.3.4\n";
+        let defs = definitions(yaml, "/p/inventory.yml");
+        let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"http_port"));
+        assert!(names.contains(&"ansible_host"));
+        let json = r#"{"all":{"vars":{"http_port":80},"hosts":{"web1":{"ansible_host":"1.2.3.4"}}}}"#;
+        let defs = definitions(json, "/p/inventory.json");
+        let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"http_port"));
+        assert!(names.contains(&"ansible_host"));
+        let text = "h1 x=a=1 a=1\n";
+        let defs = inventory_definitions(text);
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["x", "a"]
+        );
+        assert_eq!(&text[defs[0].start..defs[0].end], "x");
+        assert_eq!(&text[defs[1].start..defs[1].end], "a");
+    }
+
+    #[test]
+    fn flow_sequences_and_data_mappings_handle_bare_expressions() {
+        let refs = references("when: [foo, bar]\n");
+        let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["foo", "bar"]);
+        assert!(references("vars:\n  when: foo\n").is_empty());
+    }
+
+    #[test]
+    fn list_block_scalars_do_not_swallow_sibling_keys() {
+        let keys = scan_keys("with_items:\n  - |\n    foo: bar\n");
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["with_items"]
+        );
+        let keys = scan_keys("- shell: |\n    echo hi\n  register: out\n");
+        assert_eq!(
+            keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+            vec!["shell", "register"]
         );
     }
 }

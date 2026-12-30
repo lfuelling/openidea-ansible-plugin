@@ -20,14 +20,14 @@ const ITERATIONS: u32 = 10_000;
 const SALT_LEN: usize = 32;
 
 pub fn is_vault(text: &str) -> bool {
-    text.trim_start().starts_with("$ANSIBLE_VAULT;")
+    header(text).is_some()
 }
 
 fn valid_vault_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
 }
 
 /// The vault id from a header such as `$ANSIBLE_VAULT;1.2;AES256;dev`, if any.
@@ -89,7 +89,7 @@ fn unpad(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn seal(plaintext: &str, password: &str, salt: &[u8]) -> Result<String, String> {
-    let derived = derive(password, salt);
+    let mut derived = derive(password, salt);
     let (key1, key2, iv) = (&derived[0..32], &derived[32..64], &derived[64..80]);
     let mut data = pad(plaintext.as_bytes());
     let mut cipher = Aes256Ctr::new_from_slices(key1, iv).map_err(|e| e.to_string())?;
@@ -104,6 +104,8 @@ fn seal(plaintext: &str, password: &str, salt: &[u8]) -> Result<String, String> 
         hex::encode(tag),
         hex::encode(&data)
     );
+    derived.fill(0);
+    data.fill(0);
     let hex = hex::encode(inner);
     let mut out = String::from(HEADER);
     out.push('\n');
@@ -133,24 +135,40 @@ pub fn encrypt_with_id(
     random_bytes(&mut salt)?;
     let sealed = seal(plaintext, password, &salt)?;
     Ok(match id {
-        Some(id) => sealed.replacen(HEADER, &format!("{HEADER};{id}"), 1),
-        None => sealed,
+        Some("default") | None => sealed,
+        Some(id) => sealed.replacen(
+            HEADER,
+            &format!("$ANSIBLE_VAULT;1.2;AES256;{id}"),
+            1,
+        ),
     })
 }
 
-pub fn decrypt(text: &str, password: &str) -> Result<String, String> {
-    let header = header(text).ok_or("not an Ansible Vault file")?;
+pub fn header_error(text: &str) -> Option<String> {
+    let header = header(text)?;
     let parts: Vec<&str> = header.split(';').collect();
     if parts.len() < 3
         || parts.len() > 4
         || parts[0] != "$ANSIBLE_VAULT"
         || (parts[1] != "1.1" && parts[1] != "1.2")
-        || parts[2] != "AES256"
     {
-        return Err(format!("unsupported vault header: {header}"));
+        return Some(format!("unsupported vault header: {header}"));
+    }
+    if parts[2] != "AES256" {
+        return Some("unsupported Ansible Vault cipher (expected AES256)".into());
     }
     if parts.len() == 4 && !valid_vault_id(parts[3]) {
-        return Err("invalid vault id in header".into());
+        return Some("invalid vault id in header".into());
+    }
+    None
+}
+
+pub fn decrypt(text: &str, password: &str) -> Result<String, String> {
+    if header(text).is_none() {
+        return Err("not an Ansible Vault file".into());
+    }
+    if let Some(error) = header_error(text) {
+        return Err(error);
     }
     let body: String = text
         .lines()
@@ -179,15 +197,26 @@ pub fn decrypt(text: &str, password: &str) -> Result<String, String> {
     if fields.next().is_some() {
         return Err("vault payload has extra fields".into());
     }
-    let derived = derive(password, &salt);
+    let mut derived = derive(password, &salt);
     let (key1, key2, iv) = (&derived[0..32], &derived[32..64], &derived[64..80]);
     let mut mac = HmacSha256::new_from_slice(key2).map_err(|e| e.to_string())?;
     mac.update(&data);
-    mac.verify_slice(&tag)
-        .map_err(|_| "HMAC mismatch: wrong password or corrupted vault".to_string())?;
+    if mac.verify_slice(&tag).is_err() {
+        derived.fill(0);
+        data.fill(0);
+        return Err("HMAC mismatch: wrong password or corrupted vault".into());
+    }
     let mut cipher = Aes256Ctr::new_from_slices(key1, iv).map_err(|e| e.to_string())?;
     cipher.apply_keystream(&mut data);
-    let plain = unpad(&data)?;
+    derived.fill(0);
+    let plain = match unpad(&data) {
+        Ok(plain) => plain,
+        Err(error) => {
+            data.fill(0);
+            return Err(error);
+        }
+    };
+    data.fill(0);
     String::from_utf8(plain).map_err(|e| format!("vault plaintext is not UTF-8: {e}"))
 }
 
@@ -251,6 +280,14 @@ mod tests {
         assert_eq!(vault_id(HEADER), None);
         assert_eq!(vault_id("$ANSIBLE_VAULT;9.9;AES256;dev\n00"), None);
         assert_eq!(vault_id("$ANSIBLE_VAULT;1.2;AES256;bad id\n00"), None);
+        assert_eq!(
+            vault_id("$ANSIBLE_VAULT;1.2;AES256;dev:prod\n00").as_deref(),
+            Some("dev:prod")
+        );
+        let encrypted = encrypt_with_id("x", "pw", Some("dev:prod")).unwrap();
+        assert!(encrypted.starts_with("$ANSIBLE_VAULT;1.2;AES256;dev:prod"));
+        assert_eq!(decrypt(&encrypted, "pw").unwrap(), "x");
+        assert!(!is_vault("\n$ANSIBLE_VAULT;1.1;AES256\n00"));
     }
 
     #[test]

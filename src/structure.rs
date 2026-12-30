@@ -60,17 +60,17 @@ fn push_module(structure: &mut Structure, path: String, base: Option<String>) {
 
 /// The collection root above `.../plugins/modules/...`, if the path has one.
 fn collection_root(path: &str) -> Option<&str> {
-    path.find("/plugins/modules/").map(|pos| &path[..pos])
+    path.rfind("/plugins/modules/").map(|pos| &path[..pos])
 }
 
 /// Derives `namespace.name` for a collection root, reading `galaxy.yml` when
 /// the directory is not inside `ansible_collections/<namespace>/<name>`.
 fn collection_identity(project: &Project, root: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = root.split('/').filter(|p| !p.is_empty()).collect();
-    if let Some(pos) = parts.iter().position(|p| *p == "ansible_collections") {
-        if let (Some(namespace), Some(name)) = (parts.get(pos + 1), parts.get(pos + 2)) {
-            return Some(((*namespace).to_string(), (*name).to_string()));
-        }
+    if let Some(pos) = parts.iter().rposition(|p| *p == "ansible_collections")
+        && parts.len() == pos + 3
+    {
+        return Some((parts[pos + 1].to_string(), parts[pos + 2].to_string()));
     }
     for file in ["galaxy.yml", "galaxy.yaml"] {
         let path = format!("{}/{}", root.trim_end_matches('/'), file);
@@ -122,6 +122,7 @@ fn is_inventory_file(path: &str) -> bool {
 fn is_playbook_candidate(rel: &str) -> bool {
     if has_path_segment(rel, "group_vars")
         || has_path_segment(rel, "host_vars")
+        || has_path_segment(rel, "inventory")
         || has_path_segment(rel, "molecule")
     {
         return false;
@@ -282,8 +283,10 @@ impl Structure {
 
         for pattern in [
             "**/hosts",
+            "**/hosts.*",
             "**/inventory",
             "**/inventory.*",
+            "**/inventory/**",
             "**/group_vars/**",
             "**/host_vars/**",
         ] {
@@ -358,6 +361,7 @@ impl Structure {
             "**/requirements.yml",
             "**/requirements.yaml",
             "**/galaxy.yml",
+            "**/galaxy.yaml",
         ] {
             if let Ok(found) = project.find_files(pattern, 500) {
                 s.requirements.extend(found);
@@ -529,11 +533,26 @@ mod tests {
         mock.add_file("/p/inventory.yml", "all:\n  hosts:\n    web1:\n");
         mock.add_file("/p/inventory.j2", "{{ inventory }}\n");
         mock.add_file("/p/inventory.example", "all:\n");
+        mock.add_file("/p/hosts.yml", "all:\n  hosts:\n    web1:\n");
+        mock.add_file("/p/hosts.j2", "{{ inventory }}\n");
+        mock.add_file("/p/inventory/production.yml", "all:\n  hosts:\n    web1:\n");
         let project = openidea_plugin::host::project_of("/p/site.yml").unwrap();
         let structure = Structure::detect(&project).unwrap();
         assert!(structure.inventories.contains(&"/p/inventory.yml".to_string()));
         assert!(!structure.inventories.contains(&"/p/inventory.j2".to_string()));
         assert!(!structure.inventories.contains(&"/p/inventory.example".to_string()));
+        assert!(structure.inventories.contains(&"/p/hosts.yml".to_string()));
+        assert!(!structure.inventories.contains(&"/p/hosts.j2".to_string()));
+        assert!(
+            structure
+                .inventories
+                .contains(&"/p/inventory/production.yml".to_string())
+        );
+        assert!(
+            !structure
+                .playbooks
+                .contains(&"/p/inventory/production.yml".to_string())
+        );
     }
 
     #[test]

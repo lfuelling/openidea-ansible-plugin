@@ -93,10 +93,7 @@ impl VarIndex {
         self.files += 1;
         let source = source_of(path);
         let starts = util::line_starts(text);
-        let defs = match yaml_scan::file_kind(path) {
-            FileKind::Inventory => yaml_scan::inventory_definitions(text),
-            _ => yaml_scan::definitions(text, path),
-        };
+        let defs = yaml_scan::definitions(text, path);
         for def in defs {
             let start = util::position(text, &starts, def.start);
             let end = util::position(text, &starts, def.end);

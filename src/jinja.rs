@@ -43,6 +43,11 @@ fn find_unquoted_close(text: &str, close: &str) -> Option<usize> {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
+            if b == b'\n' {
+                quote = None;
+                i += 1;
+                continue;
+            }
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
                 continue;
@@ -81,9 +86,19 @@ fn find_endraw(text: &str, from: usize) -> Option<(usize, usize, usize)> {
         if content == "endraw" {
             return Some((start, content_start, content_end));
         }
-        search = content_end + 2;
+        search = start + 2;
     }
     None
+}
+
+fn has_new_block_opener(text: &str) -> bool {
+    for line in text.split('\n').skip(1) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("{{") || trimmed.starts_with("{%") || trimmed.starts_with("{#") {
+            return true;
+        }
+    }
+    false
 }
 
 /// All Jinja blocks in `text`.
@@ -113,7 +128,13 @@ pub fn spans(text: &str) -> Vec<Span> {
                 find_unquoted_close(rest, close)
             };
             match found {
-                Some(pos) => Some(pos),
+                Some(pos) => {
+                    if has_new_block_opener(&rest[..pos]) {
+                        None
+                    } else {
+                        Some(pos)
+                    }
+                }
                 None => {
                     missing_closers.push(close);
                     None
@@ -283,6 +304,16 @@ pub fn analyze(text: &str) -> JinjaInfo {
     info
 }
 
+fn followed_by_single_equals(text: &str, mut index: usize) -> bool {
+    let bytes = text.as_bytes();
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index < bytes.len()
+        && bytes[index] == b'='
+        && bytes.get(index + 1) != Some(&b'=')
+}
+
 fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
     let content = &text[span.content_start..span.content_end];
     let bytes = content.as_bytes();
@@ -294,6 +325,9 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
     let mut in_for = false;
     let mut assign_targets = false;
     let mut with_mode = false;
+    let mut after_is = false;
+    let mut import_mode = false;
+    let mut macro_signature = false;
     let mut depth = 0i32;
     while i < bytes.len() {
         let b = bytes[i];
@@ -343,20 +377,34 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
             let word = &content[start..i];
             let after_dot = prev == Some('.');
             let after_pipe = prev == Some('|');
+            let keyword_arg = followed_by_single_equals(content, i);
             let is_def = expect_def
-                || (in_for && words.iter().any(|w| w == "for") && !words.iter().any(|w| w == "in"));
+                || (in_for && words.iter().any(|w| w == "for") && !words.iter().any(|w| w == "in"))
+                || import_mode
+                || macro_signature;
             if is_def && !is_keyword(word) {
                 info.defs.push(Name {
                     name: word.to_string(),
                     start: span.content_start + start,
                     end: span.content_start + i,
                 });
-            } else if !after_dot && !after_pipe && !is_keyword(word) {
+            } else if !after_dot
+                && !after_pipe
+                && !after_is
+                && !keyword_arg
+                && !is_keyword(word)
+            {
                 info.refs.push(Name {
                     name: word.to_string(),
                     start: span.content_start + start,
                     end: span.content_start + i,
                 });
+            }
+            if word.eq_ignore_ascii_case("is") {
+                after_is = true;
+            } else if after_is && word.eq_ignore_ascii_case("not") {
+            } else {
+                after_is = false;
             }
             if span.kind == SpanKind::Statement {
                 if word == "for" {
@@ -364,16 +412,36 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
                     expect_def = true;
                     assign_targets = false;
                     with_mode = false;
+                    import_mode = false;
                 } else if word == "in" {
                     expect_def = false;
                 } else if word == "set" {
                     expect_def = true;
                     assign_targets = true;
                     with_mode = false;
+                    import_mode = false;
                 } else if word == "with" {
                     expect_def = true;
                     assign_targets = true;
                     with_mode = true;
+                    import_mode = false;
+                } else if word == "macro" || word == "block" {
+                    expect_def = true;
+                    assign_targets = false;
+                    import_mode = false;
+                    if word == "macro" {
+                        macro_signature = true;
+                    }
+                } else if word == "import" {
+                    expect_def = false;
+                    assign_targets = false;
+                    import_mode = true;
+                } else if word == "from" {
+                    expect_def = false;
+                    assign_targets = false;
+                    import_mode = false;
+                } else if word == "as" {
+                    expect_def = true;
                 } else if expect_def {
                     expect_def = false;
                 }
@@ -384,8 +452,16 @@ fn analyze_block(text: &str, span: Span, info: &mut JinjaInfo) {
         }
         match b {
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = (depth - 1).max(0),
-            b',' if span.kind == SpanKind::Statement && depth == 0 && assign_targets => {
+            b')' | b']' | b'}' => {
+                depth = (depth - 1).max(0);
+                if b == b')' && depth == 0 {
+                    macro_signature = false;
+                }
+            }
+            b',' if span.kind == SpanKind::Statement
+                && depth == 0
+                && (assign_targets || import_mode) =>
+            {
                 expect_def = true;
             }
             b'=' if span.kind == SpanKind::Statement => {
@@ -881,6 +957,50 @@ mod tests {
             tokens
                 .iter()
                 .all(|token| bare.is_char_boundary(token.start) && bare.is_char_boundary(token.end))
+        );
+    }
+
+    #[test]
+    fn tests_keyword_arguments_and_definitions_are_not_references() {
+        let info = analyze("{{ result is succeeded }}");
+        assert_eq!(
+            info.refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["result"]
+        );
+        let info = analyze("{{ users | map(attribute='name') | list }}");
+        assert_eq!(
+            info.refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["users"]
+        );
+        let info = analyze("{% macro button(label) %}{% endmacro %}{% block content %}{% endblock %}");
+        let defs: Vec<_> = info.defs.iter().map(|r| r.name.as_str()).collect();
+        assert!(defs.contains(&"button"));
+        assert!(defs.contains(&"label"));
+        assert!(defs.contains(&"content"));
+        assert!(info.refs.is_empty());
+        let info = analyze("{% import 'macros.j2' as m %}");
+        assert_eq!(
+            info.defs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["m"]
+        );
+    }
+
+    #[test]
+    fn unclosed_quotes_and_raw_fragments_do_not_poison_later_blocks() {
+        let text = "{{ 'oops\n{{ value }}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].end, text.len());
+        assert_eq!(
+            analyze(text).refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["value"]
+        );
+        let text = "{% raw %} {% {% endraw %} {{ x }}";
+        let blocks = spans(text);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            analyze(text).refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["x"]
         );
     }
 }

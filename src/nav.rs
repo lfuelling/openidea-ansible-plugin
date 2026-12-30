@@ -56,8 +56,10 @@ fn scalar_inner(text: &str, start: usize, end: usize) -> Option<(String, usize, 
         e -= 1;
     }
     let mut single_quoted = false;
+    let mut double_quoted = false;
     if e - s >= 2 && (bytes[s] == b'"' || bytes[s] == b'\'') && bytes[e - 1] == bytes[s] {
         single_quoted = bytes[s] == b'\'';
+        double_quoted = bytes[s] == b'"';
         s += 1;
         e -= 1;
     }
@@ -66,6 +68,8 @@ fn scalar_inner(text: &str, start: usize, end: usize) -> Option<(String, usize, 
     }
     let value = if single_quoted {
         text[s..e].replace("''", "'")
+    } else if double_quoted {
+        yaml_scan::unescape_double_quoted(&text[s..e])
     } else {
         text[s..e].to_string()
     };
@@ -216,7 +220,7 @@ pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<Handle
     } else {
         let mut stack: Vec<(usize, &str)> = Vec::new();
         for key in &keys {
-            let key_col = key.key_start.saturating_sub(starts[key.line]);
+            let key_col = key.column;
             while stack
                 .last()
                 .is_some_and(|(parent_indent, _)| key_col <= *parent_indent)
@@ -229,10 +233,7 @@ pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<Handle
             if key.key == "handlers" && !in_data_mapping {
                 let end = keys
                     .iter()
-                    .find(|k| {
-                        k.line > key.line
-                            && k.key_start.saturating_sub(starts[k.line]) <= key_col
-                    })
+                    .find(|k| k.line > key.line && k.column <= key_col)
                     .map(|k| k.line)
                     .unwrap_or(lines.len());
                 ranges.push((key.line + 1, end));
@@ -268,7 +269,7 @@ pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<Handle
             let task_col = keys
                 .iter()
                 .find(|k| k.line == i)
-                .map(|k| k.key_start - starts[i])
+                .map(|k| k.column)
                 .unwrap_or(lead + 2);
             let mut name: Option<(String, usize, usize, usize)> = None;
             let mut topics: Vec<String> = Vec::new();
@@ -276,7 +277,7 @@ pub fn parse_handlers(text: &str, path: &str, handlers_file: bool) -> Vec<Handle
                 if key.line < i || key.line >= end {
                     continue;
                 }
-                let col = key.key_start.saturating_sub(starts[key.line]);
+                let col = key.column;
                 if col != task_col {
                     continue;
                 }
@@ -552,16 +553,16 @@ fn is_data_mapping_key(name: &str) -> bool {
             | "loop_control"
             | "module_defaults"
             | "defaults"
+            | "set_fact"
     )
 }
 
 pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
-    let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
     let mut stack: Vec<(usize, Option<String>, String)> = Vec::new();
     let mut out = Vec::new();
     for key in &keys {
-        let indent = key.key_start.saturating_sub(starts[key.line]);
+        let indent = key.column;
         while stack
             .last()
             .is_some_and(|(parent_indent, _, _)| indent <= *parent_indent)
@@ -571,9 +572,10 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
         let in_data_mapping = stack
             .iter()
             .any(|(_, module, name)| module.is_none() && is_data_mapping_key(name));
+        let inside_module = stack.iter().any(|(_, module, _)| module.is_some());
         let enclosing = stack.last().and_then(|(_, module, _)| module.as_deref());
         let file_argument = key.key == "file" && enclosing.is_some();
-        let module_name = if in_data_mapping {
+        let module_name = if in_data_mapping || is_data_mapping_key(&key.key) {
             None
         } else {
             registry
@@ -606,7 +608,7 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
             }
             stack.push((indent, Some(short.to_string()), key.key.clone()));
         } else {
-            if key.key == "vars_files" {
+            if key.key == "vars_files" && !in_data_mapping && !inside_module {
                 for (value, start, end) in key_values(text, key) {
                     if !value.contains("{{") && !value.contains("{%") {
                         out.push(FileRef {
@@ -618,6 +620,8 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
                     }
                 }
             } else if key.key == "import_playbook"
+                && !in_data_mapping
+                && !inside_module
                 && let Some((value, start, end)) = scalar_value(text, key)
             {
                 out.push(FileRef {
@@ -842,7 +846,14 @@ impl<'a> JsonPositionScanner<'a> {
                 let mut index = 0usize;
                 loop {
                     path.push(format!("#{index}"));
-                    self.scan_value(path);
+                    self.skip_ws();
+                    if self.bytes.get(self.i) == Some(&b'"') {
+                        if let Some((_, start, end)) = self.scan_string() {
+                            self.positions.insert(path.clone(), (start, end));
+                        }
+                    } else {
+                        self.scan_value(path);
+                    }
                     path.pop();
                     index += 1;
                     self.skip_ws();
@@ -915,27 +926,62 @@ fn collect_json_inventory_group(
     let Some(group) = value.as_object() else {
         return;
     };
-    if let Some(hosts) = group.get("hosts").and_then(|v| v.as_object()) {
+    if let Some(hosts) = group.get("hosts") {
         position_path.push("hosts".to_string());
-        for host in hosts.keys() {
-            position_path.push(host.clone());
-            push_json_inventory_symbol(
-                out,
-                ctx,
-                InventoryKind::Host,
-                host,
-                position_path,
-            );
-            position_path.pop();
+        match hosts {
+            serde_json::Value::Object(hosts) => {
+                for host in hosts.keys() {
+                    position_path.push(host.clone());
+                    push_json_inventory_symbol(
+                        out,
+                        ctx,
+                        InventoryKind::Host,
+                        host,
+                        position_path,
+                    );
+                    position_path.pop();
+                }
+            }
+            serde_json::Value::Array(hosts) => {
+                for (index, host) in hosts.iter().enumerate() {
+                    if let Some(host) = host.as_str() {
+                        position_path.push(format!("#{index}"));
+                        push_json_inventory_symbol(
+                            out,
+                            ctx,
+                            InventoryKind::Host,
+                            host,
+                            position_path,
+                        );
+                        position_path.pop();
+                    }
+                }
+            }
+            _ => {}
         }
         position_path.pop();
     }
-    if let Some(children) = group.get("children").and_then(|v| v.as_object()) {
+    if let Some(children) = group.get("children") {
         position_path.push("children".to_string());
-        for (child, value) in children {
-            position_path.push(child.clone());
-            collect_json_inventory_group(child, value, out, ctx, position_path);
-            position_path.pop();
+        match children {
+            serde_json::Value::Object(children) => {
+                for (child, value) in children {
+                    position_path.push(child.clone());
+                    collect_json_inventory_group(child, value, out, ctx, position_path);
+                    position_path.pop();
+                }
+            }
+            serde_json::Value::Array(children) => {
+                for (index, child) in children.iter().enumerate() {
+                    if let Some(child) = child.as_str() {
+                        position_path.push(format!("#{index}"));
+                        let empty = serde_json::Value::Null;
+                        collect_json_inventory_group(child, &empty, out, ctx, position_path);
+                        position_path.pop();
+                    }
+                }
+            }
+            _ => {}
         }
         position_path.pop();
     }
@@ -964,6 +1010,9 @@ fn parse_json_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     let mut out = Vec::new();
     let mut position_path = Vec::new();
     for (name, value) in &root {
+        if name == "_meta" {
+            continue;
+        }
         position_path.push(name.clone());
         collect_json_inventory_group(name, value, &mut out, &ctx, &mut position_path);
         position_path.pop();
@@ -983,15 +1032,11 @@ fn parse_yaml_inventory(text: &str, path: &str) -> Vec<InventorySymbol> {
     }
     let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
-    let top_indent = keys
-        .iter()
-        .map(|key| key.key_start.saturating_sub(starts[key.line]))
-        .min()
-        .unwrap_or(0);
+    let top_indent = keys.iter().map(|key| key.column).min().unwrap_or(0);
     let mut stack: Vec<(usize, Role)> = Vec::new();
     let mut out = Vec::new();
     for key in &keys {
-        let indent = key.key_start.saturating_sub(starts[key.line]);
+        let indent = key.column;
         while stack
             .last()
             .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
@@ -1365,6 +1410,55 @@ mod tests {
         let roles = role_refs("roles:\n- web\n");
         assert_eq!(roles[0].name, "web");
     }
+
+    #[test]
+    fn scalar_unescaping_flow_mappings_and_data_mappings() {
+        let refs = handler_refs("notify: \"Restart \\\"web\\\"\"\n");
+        assert_eq!(refs[0].name, "Restart \"web\"");
+        let registry = ModuleRegistry::new();
+        let refs = file_refs("include_vars: {name: foo, file: vars.yml}\n", &registry);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].value, "vars.yml");
+        let refs = file_refs("copy: {dest: x, src: y}\n", &registry);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].value, "y");
+        let handlers = parse_handlers(
+            "- set_fact:\n    handlers:\n      - name: fake\n",
+            "/p/site.yml",
+            false,
+        );
+        assert!(handlers.is_empty());
+        let refs = file_refs("- set_fact:\n    include_vars: config\n", &registry);
+        assert!(refs.is_empty());
+        let refs = file_refs("vars:\n  vars_files:\n    - secret.yml\n", &registry);
+        assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn role_refs_handle_continuation_lines_and_flow_lists() {
+        let refs = role_refs("roles:\n  - tags: x\n    role: web\n");
+        assert_eq!(
+            refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["web"]
+        );
+        let refs = role_refs("roles: [web, \"db\"]\n");
+        assert_eq!(
+            refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["web", "db"]
+        );
+    }
+
+    #[test]
+    fn json_inventory_handles_meta_and_array_hosts() {
+        let text = r#"{"_meta":{"hostvars":{"h1":{}}},"web":{"hosts":["h1"]}}"#;
+        let symbols = parse_inventory(text, "/p/inventory.json");
+        assert!(
+            symbols
+                .iter()
+                .any(|s| s.kind == InventoryKind::Host && s.name == "h1")
+        );
+        assert!(!symbols.iter().any(|s| s.name == "_meta"));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1447,12 +1541,11 @@ pub fn collection_refs(text: &str) -> Vec<CollectionRef> {
 }
 
 pub fn module_default_keys(text: &str) -> Vec<yaml_scan::KeyLine> {
-    let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
     let mut stack: Vec<(usize, &str)> = Vec::new();
     let mut out = Vec::new();
     for key in &keys {
-        let indent = key.key_start.saturating_sub(starts[key.line]);
+        let indent = key.column;
         while stack
             .last()
             .is_some_and(|(parent_indent, _)| indent <= *parent_indent)
@@ -1515,8 +1608,35 @@ pub fn role_refs(text: &str) -> Vec<RoleRef> {
     let lines: Vec<&str> = text.split('\n').collect();
     let keys = yaml_scan::scan_keys(text);
     let mut out = Vec::new();
+    let push_scalar = |out: &mut Vec<RoleRef>, line_no: usize, value: &str, offset: usize| {
+        let line_start = starts.get(line_no).copied().unwrap_or(0);
+        let start = line_start + offset;
+        if let Some((value, start, end)) =
+            yaml_scan::scalar_value_at(text, start, start + value.len())
+            && !value.is_empty()
+            && !value.contains("{{")
+        {
+            out.push(RoleRef {
+                name: value,
+                start,
+                end,
+            });
+        }
+    };
     for key in &keys {
-        if key.key != "roles" || !key.value.is_empty() {
+        if key.key != "roles" {
+            continue;
+        }
+        if !key.value.is_empty() {
+            for (value, start, end) in key_values(text, key) {
+                if !value.is_empty() && !value.contains("{{") && !value.contains(':') {
+                    out.push(RoleRef {
+                        name: value,
+                        start,
+                        end,
+                    });
+                }
+            }
             continue;
         }
         let mut line_no = key.line + 1;
@@ -1549,6 +1669,24 @@ pub fn role_refs(text: &str) -> Vec<RoleRef> {
                         break;
                     }
                     if indent != item_indent {
+                        if indent == item_indent + 2 {
+                            let mapping = leading.trim_end();
+                            for prefix in ["role:", "name:"] {
+                                if let Some(value) = mapping.strip_prefix(prefix) {
+                                    let lead = value.len() - value.trim_start().len();
+                                    let value = value.trim();
+                                    if !value.is_empty() {
+                                        push_scalar(
+                                            &mut out,
+                                            line_no,
+                                            value,
+                                            indent + prefix.len() + lead,
+                                        );
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         line_no += 1;
                         continue;
                     }
@@ -1570,17 +1708,7 @@ pub fn role_refs(text: &str) -> Vec<RoleRef> {
                 ("", 0)
             };
             if !value_raw.is_empty() {
-                let quoted = value_raw.starts_with('\'') || value_raw.starts_with('"');
-                let value = value_raw.trim_matches(['\'', '"']);
-                let offset = value_offset + usize::from(quoted);
-                if !value.is_empty() && !value.contains("{{") {
-                    let start = starts[line_no] + offset;
-                    out.push(RoleRef {
-                        name: value.to_string(),
-                        start,
-                        end: start + value.len(),
-                    });
-                }
+                push_scalar(&mut out, line_no, value_raw, value_offset);
             }
             line_no += 1;
         }
@@ -1611,12 +1739,11 @@ pub fn module_call_keys_with(
     text: &str,
     is_module_name: impl Fn(&str) -> bool,
 ) -> Vec<yaml_scan::KeyLine> {
-    let starts = util::line_starts(text);
     let keys = yaml_scan::scan_keys(text);
     let mut stack: Vec<(usize, bool, &str)> = Vec::new();
     let mut out = Vec::new();
     for key in &keys {
-        let indent = key.key_start.saturating_sub(starts[key.line]);
+        let indent = key.column;
         while stack
             .last()
             .is_some_and(|(parent_indent, _, _)| indent <= *parent_indent)

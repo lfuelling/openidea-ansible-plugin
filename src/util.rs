@@ -51,10 +51,13 @@ pub fn offset(text: &str, starts: &[usize], at: Position) -> usize {
         return text.len();
     }
     let start = starts[line];
-    let end = starts
+    let mut end = starts
         .get(line + 1)
         .map(|&next| next.saturating_sub(1).max(start))
         .unwrap_or(text.len());
+    if end > start && text.as_bytes().get(end - 1) == Some(&b'\r') {
+        end -= 1;
+    }
     let mut utf16 = 0u32;
     for (i, ch) in text[start..end].char_indices() {
         if utf16 >= at.character {
@@ -107,10 +110,24 @@ pub fn dotted_word_at(text: &str, at: Position) -> Option<(usize, usize, String)
     while end < bytes.len() && is_word(bytes[end]) {
         end += 1;
     }
+    while start < end && bytes[start] == b'.' {
+        start += 1;
+    }
+    while end > start && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
     if start == end {
         return None;
     }
-    Some((start, end, text[start..end].trim_matches('.').to_string()))
+    Some((start, end, text[start..end].to_string()))
+}
+
+fn can_open_quote(line: &str, index: usize) -> bool {
+    index == 0
+        || line[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
 }
 
 /// Strips a trailing comment (`#` outside quotes) and returns the code part.
@@ -128,8 +145,8 @@ pub fn strip_comment(line: &str) -> &str {
             continue;
         }
         match ch {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
+            '\'' if !double && (single || can_open_quote(line, i)) => single = !single,
+            '"' if !single && (double || can_open_quote(line, i)) => double = !double,
             '#' if !single
                 && !double
                 && (i == 0 || line[..i].chars().next_back().is_some_and(char::is_whitespace)) =>
@@ -157,8 +174,8 @@ pub fn strip_ini_comment(line: &str) -> &str {
             continue;
         }
         match ch {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
+            '\'' if !double && (single || can_open_quote(line, i)) => single = !single,
+            '"' if !single && (double || can_open_quote(line, i)) => double = !double,
             '#' if !single && !double => return &line[..i],
             ';' if !single && !double && line[..i].trim().is_empty() => return &line[..i],
             _ => {}
