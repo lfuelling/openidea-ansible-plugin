@@ -1519,7 +1519,7 @@ impl Plugin for AnsiblePlugin {
                     "ansible-playbook",
                     "ansible-playbook",
                     &command,
-                    &root,
+                    "",
                 )?;
                 Ok(Some("started ansible-playbook".into()))
             }
@@ -4243,6 +4243,27 @@ mod tests {
         let partial = mock.run_anything_suggest(&mut plugin, "ansible", "ans");
         assert!(!partial.is_empty());
         assert!(mock.run_anything_run(&mut plugin, "ansible", "ansible doc copy"));
+    }
+
+    #[test]
+    fn run_playbook_opens_terminal_in_project_root() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:ansible-playbook",
+        ]);
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/site.yml", "- hosts: all\n");
+        mock.select_paths(&["/p/site.yml"]);
+        let mut plugin = AnsiblePlugin::default();
+        let ctx = mock.invocation();
+        plugin
+            .run_command("ansible.run-playbook", &ctx, None)
+            .unwrap();
+        assert_eq!(
+            mock.terminal_cwd("ansible-playbook").as_deref(),
+            Some("")
+        );
     }
 
     #[test]
