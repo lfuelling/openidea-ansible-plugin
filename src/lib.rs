@@ -1294,7 +1294,10 @@ impl Plugin for AnsiblePlugin {
         Ok(())
     }
 
-    fn deactivate(&mut self) {}
+    fn deactivate(&mut self) {
+        self.vault_passwords.clear();
+        self.pending_vault = None;
+    }
 
     fn run_command(
         &mut self,
@@ -1432,6 +1435,11 @@ impl Plugin for AnsiblePlugin {
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
+            if matches!(event, Event::ProjectClosed(_)) {
+                self.vault_passwords.clear();
+                self.pending_vault = None;
+                continue;
+            }
             if let Event::Other { kind, data } = event
                 && kind == "content-tab-action"
                 && let Ok(action) = serde_json::from_str::<ContentTabAction>(data)
@@ -1639,13 +1647,26 @@ impl AnsiblePlugin {
             );
             return Ok(());
         };
-        let text = project.read_file(path).unwrap_or_default();
+        let text = match project.read_file(path) {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = host::reply_content_tab(
+                    &action.request_id,
+                    &ContentTabReply {
+                        error: Some(error.to_string()),
+                        ..Default::default()
+                    },
+                );
+                return Ok(());
+            }
+        };
         let id = vault::vault_id(&text);
         match vault::encrypt_with_id(&action.content, &password, id.as_deref())
             .map_err(Error::Failed)
             .and_then(|encrypted| project.write_file(path, &encrypted))
         {
             Ok(()) => {
+                self.vault_passwords.remove(path);
                 let _ = host::reply_content_tab(
                     &action.request_id,
                     &ContentTabReply {
