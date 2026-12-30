@@ -187,25 +187,21 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
         }
         // Inline flow mappings: `vars: {a: 1, b: 2}`.
         if value.starts_with('{') {
-            inline_keys(text, line_offset, value_start, indent, line_no, &mut out);
+            inline_keys(code, line_offset, value_start, indent, line_no, &mut out);
         }
     }
     out
 }
 
 fn inline_keys(
-    text: &str,
+    code: &str,
     line_offset: usize,
     value_start: usize,
     indent: usize,
     line_no: usize,
     out: &mut Vec<KeyLine>,
 ) {
-    let line_end = text[line_offset..]
-        .find('\n')
-        .map(|p| line_offset + p)
-        .unwrap_or(text.len());
-    let raw = &text[line_offset + value_start..line_end];
+    let raw = &code[value_start..];
     let open = raw.find('{').map(|i| i + 1).unwrap_or(0);
     let close = raw.rfind('}').unwrap_or(raw.len()).max(open);
     let segment = &raw[open..close];
@@ -702,5 +698,8 @@ mod tests {
         let defs = definitions(text, "/p/site.yml");
         let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b"]);
+        let keys = scan_keys("vars: {when: foo} # }\n");
+        assert_eq!(keys[1].key, "when");
+        assert_eq!(keys[1].value, "foo");
     }
 }
