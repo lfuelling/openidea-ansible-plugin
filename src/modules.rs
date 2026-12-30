@@ -1227,22 +1227,39 @@ fn decode_html_entity(entity: &str) -> Option<char> {
 }
 
 fn decode_html_entities(input: &str) -> String {
+    const MAX_ENTITY_BYTES: usize = 32;
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find('&') {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 1..];
-        if let Some(semi) = after.find(';')
-            && let Some(ch) = decode_html_entity(&after[..semi])
-        {
-            out.push(ch);
-            rest = &after[semi + 1..];
+    let mut i = 0;
+    while i < input.len() {
+        if bytes[i] == b'&' {
+            let mut semi = None;
+            for offset in 0..MAX_ENTITY_BYTES {
+                let index = i + 1 + offset;
+                if index >= bytes.len() {
+                    break;
+                }
+                if bytes[index] == b';' {
+                    semi = Some(offset);
+                    break;
+                }
+            }
+            if let Some(offset) = semi {
+                let entity = &input[i + 1..i + 1 + offset];
+                if let Some(ch) = decode_html_entity(entity) {
+                    out.push(ch);
+                    i += offset + 2;
+                    continue;
+                }
+            }
+            out.push('&');
+            i += 1;
             continue;
         }
-        out.push('&');
-        rest = after;
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
     out
 }
 
@@ -1783,6 +1800,15 @@ options:
         assert!(!rendered.contains("<script>"));
         assert!(!rendered.contains("<img"));
         assert!(!rendered.contains("<b>"));
+    }
+
+    #[test]
+    fn html_entity_decoder_handles_long_and_unterminated_input() {
+        let input = "&".repeat(10_000);
+        assert_eq!(decode_html_entities(&input), input);
+        let long = format!("&{};", "a".repeat(64));
+        assert_eq!(decode_html_entities(&long), long);
+        assert_eq!(decode_html_entities("&amp;lt;"), "&lt;");
     }
 
     #[test]
