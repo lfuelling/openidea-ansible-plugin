@@ -2607,6 +2607,16 @@ fn yaml_flow_balanced(text: &str) -> bool {
 /// complete lines without Jinja blocks whose flow delimiters are balanced.
 /// Jinja blocks inside a flow sequence or mapping otherwise leave fragments
 /// like `]` that YAML parsers reject.
+fn yaml_key_prefix_end(prefix: &str) -> Option<usize> {
+    let keys = yaml_scan::scan_keys(prefix);
+    let key = keys.first()?;
+    if key.line != 0 {
+        return None;
+    }
+    let colon = prefix[key.key_end..].find(':')? + key.key_end;
+    Some(colon + 1)
+}
+
 fn yaml_template_ranges(text: &str, spans: &[jinja::Span]) -> Vec<(usize, usize)> {
     let starts = line_starts(text);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -2659,12 +2669,21 @@ fn yaml_template_ranges(text: &str, spans: &[jinja::Span]) -> Vec<(usize, usize)
             .copied()
             .unwrap_or(text.len())
             .max(line_end);
-        let has_jinja = spans
+        let first_span = spans
             .iter()
-            .any(|span| span.start < line_limit && span.end > line_start);
-        if has_jinja {
+            .filter(|span| span.start < line_limit && span.end > line_start)
+            .map(|span| span.start.max(line_start) - line_start)
+            .min();
+        if let Some(first_span) = first_span {
             if let Some(start) = block_start.take() {
                 flush(start, block_end, &mut ranges);
+            }
+            let prefix = &line[..first_span.min(line.len())];
+            if let Some(end) = yaml_key_prefix_end(prefix) {
+                let slice = &line[..end];
+                if yaml_flow_balanced(slice) {
+                    ranges.push((line_start, line_start + end));
+                }
             }
         } else {
             if block_start.is_none() {
@@ -4849,7 +4868,8 @@ mod tests {
             .collect();
         assert!(slices.iter().any(|slice| slice.contains("server:")));
         assert!(slices.iter().any(|slice| slice.contains("cache:")));
-        assert!(!slices.iter().any(|slice| slice.contains("labels:")));
+        assert!(slices.iter().any(|slice| slice.contains("labels:")));
+        assert!(!slices.iter().any(|slice| slice.contains("labels: [")));
         assert!(!slices.iter().any(|slice| slice.trim_start().starts_with(']')));
         assert!(slices.iter().all(|slice| yaml_flow_balanced(slice)));
 
