@@ -362,17 +362,55 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
             out.extend(inventory_definitions(text));
         }
         FileKind::Playbook | FileKind::Other => {
-            let mut regions: Vec<usize> = Vec::new();
+            let starts = crate::util::line_starts(text);
+            let column = |k: &KeyLine| {
+                let line_start = starts.get(k.line).copied().unwrap_or(0);
+                let prefix = &text[line_start..k.key_start.min(text.len())];
+                if prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_whitespace() || b == b'-')
+                {
+                    k.key_start.saturating_sub(line_start)
+                } else {
+                    k.indent
+                }
+            };
+            let mut regions: Vec<(usize, Option<usize>)> = Vec::new();
+            let mut prompts: Vec<usize> = Vec::new();
             for k in &keys {
-                while regions.last().is_some_and(|indent| k.indent <= *indent) {
+                let col = column(k);
+                while prompts.last().is_some_and(|indent| col <= *indent) {
+                    prompts.pop();
+                }
+                if !prompts.is_empty() && k.key == "name" && !k.value.is_empty() {
+                    push_def(
+                        &mut out,
+                        text,
+                        &k.value,
+                        k.value_start,
+                        k.value_start + k.value.len(),
+                    );
+                }
+                while regions.last().is_some_and(|(indent, _)| col <= *indent) {
                     regions.pop();
                 }
-                let in_vars = !regions.is_empty();
+                let in_vars = if let Some((_, child_indent)) = regions.last_mut() {
+                    match child_indent {
+                        None => {
+                            *child_indent = Some(col);
+                            true
+                        }
+                        Some(indent) => col == *indent,
+                    }
+                } else {
+                    false
+                };
                 if in_vars {
                     push_def(&mut out, text, &k.key, k.key_start, k.key_end);
                 }
                 match k.key.as_str() {
-                    "vars" | "defaults" | "vars_prompt" => regions.push(k.indent),
+                    "vars" | "defaults" => regions.push((col, None)),
+                    "vars_prompt" => prompts.push(col),
                     "register" => {
                         let name = k.value.split_whitespace().next().unwrap_or("");
                         if !name.is_empty()
@@ -388,15 +426,21 @@ pub fn definitions(text: &str, path: &str) -> Vec<VarDef> {
                         }
                     }
                     "set_fact" => {
-                        regions.push(k.indent);
+                        regions.push((col, None));
+                        let mut search = 0;
                         for part in k.value.split_whitespace() {
+                            let Some(offset) = k.value[search..].find(part) else {
+                                continue;
+                            };
+                            let part_start = k.value_start + search + offset;
+                            search += offset + part.len();
                             if let Some((name, _)) = part.split_once('=') {
                                 push_def(
                                     &mut out,
                                     text,
                                     name,
-                                    k.value_start,
-                                    k.value_start + name.len(),
+                                    part_start,
+                                    part_start + name.len(),
                                 );
                             }
                         }
@@ -695,6 +739,38 @@ mod tests {
         let defs = definitions(text, "/p/site.yml");
         let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b", "out", "c"]);
+    }
+
+    #[test]
+    fn definitions_ignore_nested_data_and_preserve_set_fact_offsets() {
+        let text = "vars:\n  foo:\n    bar: 1\n  baz: 2\n";
+        let defs = definitions(text, "/p/site.yml");
+        let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["foo", "baz"]);
+
+        let text = "set_fact: a=1 b=2\n";
+        let defs = definitions(text, "/p/site.yml");
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        for def in &defs {
+            assert_eq!(&text[def.start..def.end], def.name);
+        }
+
+        let text = "- set_fact:\n    a: 1\n  register: out\n";
+        let defs = definitions(text, "/p/site.yml");
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "out"]
+        );
+
+        let text = "vars_prompt:\n  - name: username\n    prompt: Name\n";
+        let defs = definitions(text, "/p/site.yml");
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["username"]
+        );
     }
 
     #[test]
