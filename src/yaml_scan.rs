@@ -104,6 +104,14 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = quote {
+                if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
                 if b == q {
                     i += 1;
                     break;
@@ -127,13 +135,33 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
             let inner = &raw_key[1..raw_key.len() - 1];
             let lead = inner.len() - inner.trim_start().len();
             let trimmed = inner.trim();
+            let key = if quote == Some(b'\'') {
+                trimmed.replace("''", "'")
+            } else {
+                let mut out = String::with_capacity(trimmed.len());
+                let mut chars = trimmed.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out
+            };
             (
-                trimmed,
+                key,
                 key_start + 1 + lead,
                 key_start + 1 + lead + trimmed.len(),
             )
         } else {
-            (raw_key, key_start, key_start + raw_key.len())
+            (
+                raw_key.to_string(),
+                key_start,
+                key_start + raw_key.len(),
+            )
         };
         if key.is_empty() {
             continue;
@@ -146,7 +174,7 @@ pub fn scan_keys(text: &str) -> Vec<KeyLine> {
         }
         let value = code[value_start..].trim_end().to_string();
         out.push(KeyLine {
-            key: key.to_string(),
+            key,
             key_start: line_offset + inner_start,
             key_end: line_offset + inner_end,
             indent,
@@ -647,6 +675,15 @@ mod tests {
         assert_eq!(&text[keys[0].key_start..keys[0].key_end], "quoted key");
         assert_eq!(keys[1].key, "other");
         assert_eq!(&text[keys[1].key_start..keys[1].key_end], "other");
+    }
+
+    #[test]
+    fn quoted_keys_with_escaped_quotes_are_scanned() {
+        let text = "\"a\\\"b\": 1\n'it''s': 2\n";
+        let keys = scan_keys(text);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].key, "a\"b");
+        assert_eq!(keys[1].key, "it's");
     }
 
     #[test]
