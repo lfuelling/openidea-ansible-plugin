@@ -387,7 +387,7 @@ pub static MODULES: &[Module] = &[
         summary: "Dynamically include a task list",
         description: "Includes a task file at runtime.",
         params: &[
-            ("file", "Task file to include.", true),
+            ("file", "Task file to include.", false),
             ("apply", "Keywords applied to included tasks.", false),
         ],
     },
@@ -396,7 +396,7 @@ pub static MODULES: &[Module] = &[
         summary: "Statically import a task list",
         description: "Imports a task file at parse time.",
         params: &[
-            ("file", "Task file to import.", true),
+            ("file", "Task file to import.", false),
             ("apply", "Keywords applied to imported tasks.", false),
         ],
     },
@@ -451,7 +451,7 @@ pub static MODULES: &[Module] = &[
         name: "fail",
         summary: "Fail with a custom message",
         description: "Aborts the play with a message.",
-        params: &[("msg", "Failure message.", true)],
+        params: &[("msg", "Failure message.", false)],
     },
     Module {
         name: "wait_for",
@@ -684,7 +684,7 @@ pub static MODULES: &[Module] = &[
         ],
     },
     Module {
-        name: "kubernetes",
+        name: "k8s",
         summary: "Manage Kubernetes objects",
         description: "Creates, patches or deletes Kubernetes resources.",
         params: &[
@@ -703,7 +703,7 @@ pub static MODULES: &[Module] = &[
 pub fn fqcn_of(name: &str) -> String {
     match name {
         "docker_container" => "community.docker.docker_container".into(),
-        "kubernetes" => "kubernetes.core.k8s".into(),
+        "k8s" | "kubernetes" => "kubernetes.core.k8s".into(),
         "mysql_db" | "mysql_user" => format!("community.mysql.{name}"),
         "postgresql_db" => format!("community.postgresql.{name}"),
         _ => format!("ansible.builtin.{name}"),
@@ -1488,6 +1488,30 @@ mod tests {
             registry.find("community.general.copy").is_none(),
             "an FQDN never falls back to the built-in short name"
         );
+    }
+
+    #[test]
+    fn catalogue_metadata_matches_ansible_defaults() {
+        let registry = ModuleRegistry::new();
+        assert!(!registry.find("fail").unwrap().param("msg").unwrap().required);
+        assert!(
+            !registry
+                .find("include_tasks")
+                .unwrap()
+                .param("file")
+                .unwrap()
+                .required
+        );
+        assert!(
+            !registry
+                .find("import_tasks")
+                .unwrap()
+                .param("file")
+                .unwrap()
+                .required
+        );
+        let k8s = registry.find("k8s").unwrap();
+        assert_eq!(k8s.fqcn, "kubernetes.core.k8s");
     }
 
     #[test]
