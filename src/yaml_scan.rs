@@ -502,11 +502,12 @@ fn value_ranges(
             line_no += 1;
             continue;
         }
-        let indent = code.len() - code.trim_start().len();
-        if indent <= key.indent {
+        let leading = code.trim_start();
+        let indent = code.len() - leading.len();
+        if indent < key.indent || (indent == key.indent && !leading.starts_with("- ")) {
             break;
         }
-        let Some(rest) = code.trim_start().strip_prefix("- ") else {
+        let Some(rest) = leading.strip_prefix("- ") else {
             break;
         };
         let rest_trim = rest.trim();
@@ -771,6 +772,18 @@ mod tests {
             defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             vec!["username"]
         );
+    }
+
+    #[test]
+    fn same_indent_block_sequences_produce_expression_ranges() {
+        let text = "when:\n- foo\n- bar > 1\n";
+        let ranges = jinja_expression_ranges(text);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].0..ranges[0].1], "foo");
+        assert_eq!(&text[ranges[1].0..ranges[1].1], "bar > 1");
+        let refs = references(text);
+        let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["foo", "bar"]);
     }
 
     #[test]
