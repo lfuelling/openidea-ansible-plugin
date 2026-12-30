@@ -461,10 +461,13 @@ pub fn file_refs(text: &str, registry: &ModuleRegistry) -> Vec<FileRef> {
         }
         let enclosing = stack.iter().rev().find_map(|(_, module)| module.as_deref());
         let file_argument = key.key == "file" && enclosing.is_some();
+        let module_name = registry
+            .find(&key.key)
+            .map(|module| module.name.as_str())
+            .or_else(|| (key.key == "script").then_some("script"));
         if !file_argument
-            && let Some(module) = registry.find(&key.key)
+            && let Some(short) = module_name
         {
-            let short = module.name.as_str();
             if matches!(
                 short,
                 "include_tasks" | "import_tasks" | "include_vars" | "import_playbook" | "script"
@@ -772,6 +775,10 @@ mod tests {
         assert_eq!(refs[0].kind, FileRefKind::Tasks);
         assert_eq!(refs[1].value, "vars.yml");
         assert_eq!(refs[1].kind, FileRefKind::Vars);
+        let refs = file_refs("script: deploy.sh\n", &registry);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].value, "deploy.sh");
+        assert_eq!(refs[0].kind, FileRefKind::Script);
     }
 
     #[test]
