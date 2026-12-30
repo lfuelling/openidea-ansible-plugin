@@ -225,7 +225,7 @@ pub static FILTERS: &[Doc] = &[
     Doc {
         name: "fileglob",
         summary: "List files matching a glob pattern.",
-        details: "Returns matching files on the controller, sorted by name.",
+        details: "Returns matching files on the controller.",
         source: "Ansible built-in filter",
     },
     Doc {
