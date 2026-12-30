@@ -2535,6 +2535,120 @@ impl DocumentIndexer for AnsiblePlugin {
     }
 }
 
+fn yaml_flow_balanced(text: &str) -> bool {
+    let mut depth = 0i32;
+    let mut block_indent: Option<usize> = None;
+    for line in text.split('\n') {
+        let code = util::strip_comment(line);
+        let trimmed = code.trim();
+        let indent = code.len() - code.trim_start().len();
+        if let Some(block) = block_indent {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if indent > block {
+                continue;
+            }
+            block_indent = None;
+        }
+        let rest = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let is_block = rest.starts_with('|')
+            || rest.starts_with('>')
+            || rest.rsplit_once(':').is_some_and(|(_, value)| {
+                let value = value.trim();
+                value.starts_with('|') || value.starts_with('>')
+            });
+        let mut single = false;
+        let mut double = false;
+        let mut escaped = false;
+        let mut prev: Option<char> = None;
+        for ch in code.chars() {
+            if double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    double = false;
+                }
+                prev = Some(ch);
+                continue;
+            }
+            if single {
+                if ch == '\'' {
+                    single = false;
+                }
+                prev = Some(ch);
+                continue;
+            }
+            let can_open = prev.is_none_or(|p| !p.is_alphanumeric() && p != '_');
+            match ch {
+                '"' if can_open => double = true,
+                '\'' if can_open => single = true,
+                '[' | '{' => depth += 1,
+                ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            prev = Some(ch);
+        }
+        if is_block {
+            block_indent = Some(indent);
+        }
+    }
+    depth == 0
+}
+
+/// Ranges of a Jinja template that are safe to parse as standalone YAML:
+/// complete lines without Jinja blocks whose flow delimiters are balanced.
+/// Jinja blocks inside a flow sequence or mapping otherwise leave fragments
+/// like `]` that YAML parsers reject.
+fn yaml_template_ranges(text: &str, spans: &[jinja::Span]) -> Vec<(usize, usize)> {
+    let starts = line_starts(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut ranges = Vec::new();
+    let mut block_start: Option<usize> = None;
+    let mut block_end = 0usize;
+    let flush = |start: usize, end: usize, ranges: &mut Vec<(usize, usize)>| {
+        if end > start
+            && !text[start..end].trim().is_empty()
+            && yaml_flow_balanced(&text[start..end])
+        {
+            ranges.push((start, end));
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let line_start = starts.get(index).copied().unwrap_or(text.len());
+        let line_end = line_start + line.len();
+        let line_limit = starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(text.len())
+            .max(line_end);
+        let has_jinja = spans
+            .iter()
+            .any(|span| span.start < line_limit && span.end > line_start);
+        if has_jinja {
+            if let Some(start) = block_start.take() {
+                flush(start, block_end, &mut ranges);
+            }
+        } else {
+            if block_start.is_none() {
+                block_start = Some(line_start);
+            }
+            block_end = line_end;
+        }
+    }
+    if let Some(start) = block_start {
+        flush(start, block_end, &mut ranges);
+    }
+    ranges
+}
+
 impl Injections for AnsiblePlugin {
     fn injections(&mut self, doc: &Document) -> Vec<Injection> {
         if is_vault_language(&doc.language)
@@ -2555,7 +2669,12 @@ impl Injections for AnsiblePlugin {
             let Some(language) = underlying_language(&doc.path, &doc.text) else {
                 return Vec::new();
             };
-            return jinja::outside(&doc.text, &spans)
+            let ranges = if language == "yaml" {
+                yaml_template_ranges(&doc.text, &spans)
+            } else {
+                jinja::outside(&doc.text, &spans)
+            };
+            return ranges
                 .into_iter()
                 .map(|(start, end)| Injection {
                     range: range_at_with(doc, &starts, start, end),
@@ -4675,6 +4794,34 @@ mod tests {
         let doc = editor(text);
         let hover = HoverProvider::hover(&mut plugin, &doc, position_of(text, "dest")).unwrap();
         assert!(hover.markdown.contains("Fresh destination docs."));
+    }
+
+    #[test]
+    fn yaml_injections_skip_fragments_split_by_jinja_flow_syntax() {
+        let mut plugin = AnsiblePlugin::default();
+        let text = "server:\n  connections:\n    {% for c in x %}\n    {{ c.name }}:\n      url: {{ c.url }}\n    {% endfor %}\nlabels: [{% for label in labels %}'{{ label }}'{% if not loop.last %},{% endif %}{% endfor %}]\ncache:\n  enabled: true\n";
+        let doc = Document {
+            path: "/p/templates/home.yml.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let injections = Injections::injections(&mut plugin, &doc);
+        assert!(injections.iter().all(|injection| injection.language == "yaml"));
+        let starts = line_starts(text);
+        let slices: Vec<String> = injections
+            .iter()
+            .map(|injection| {
+                let start = util::offset(text, &starts, injection.range.start);
+                let end = util::offset(text, &starts, injection.range.end);
+                text[start..end].to_string()
+            })
+            .collect();
+        assert!(slices.iter().any(|slice| slice.contains("server:")));
+        assert!(slices.iter().any(|slice| slice.contains("cache:")));
+        assert!(!slices.iter().any(|slice| slice.contains("labels:")));
+        assert!(!slices.iter().any(|slice| slice.trim_start().starts_with(']')));
+        assert!(slices.iter().all(|slice| yaml_flow_balanced(slice)));
     }
 
     #[test]
