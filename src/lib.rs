@@ -519,7 +519,8 @@ fn enclosing_module_key(
         let in_data_mapping = stack.iter().any(|(key, _, module)| {
             module.is_none() && is_data_mapping_key(&key.key)
         });
-        let module = if in_data_mapping || !is_module_name(&key.key) {
+        let inside_module = stack.iter().any(|(_, _, module)| module.is_some());
+        let module = if in_data_mapping || inside_module || !is_module_name(&key.key) {
             None
         } else {
             Some(key.key.as_str())
@@ -3363,6 +3364,18 @@ mod tests {
         assert_eq!(
             enclosing_module_key(task, offset, is_module)
                 .map(|(module, _, _)| module),
+            Some("copy".to_string())
+        );
+    }
+
+    #[test]
+    fn enclosing_module_ignores_module_named_parameters() {
+        let registry = modules::ModuleRegistry::new();
+        let is_module = |name: &str| registry.find(name).is_some();
+        let text = "- copy:\n    dest: /tmp/x\n    group: wheel\n    mode: 0644\n";
+        let offset = text.find("    mode").unwrap();
+        assert_eq!(
+            enclosing_module_key(text, offset, is_module).map(|(module, _, _)| module),
             Some("copy".to_string())
         );
     }
