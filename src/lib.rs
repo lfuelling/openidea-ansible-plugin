@@ -658,15 +658,15 @@ fn yaml_symbols(doc: &Document, registry: &modules::ModuleRegistry) -> Vec<Docum
 /// Whether `doc` is a virtual document the host created for an injected
 /// language. The host asks providers for both the injected document and the
 /// outer editor document, so answering on the virtual one duplicates results.
-fn is_injected_document(doc: &Document) -> bool {
-    let path = doc.path.replace('\\', "/").to_ascii_lowercase();
+fn is_injected_path_language(path: &str, language: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path);
     let template = name.ends_with(".j2")
         || name.ends_with(".jinja")
         || name.ends_with(".jinja2");
-    let jinja = doc.language.eq_ignore_ascii_case("jinja")
-        || doc.language.eq_ignore_ascii_case("jinja2")
-        || doc.language.eq_ignore_ascii_case("j2");
+    let jinja = language.eq_ignore_ascii_case("jinja")
+        || language.eq_ignore_ascii_case("jinja2")
+        || language.eq_ignore_ascii_case("j2");
     if jinja {
         if template {
             return false;
@@ -680,6 +680,10 @@ fn is_injected_document(doc: &Document) -> bool {
             || name.starts_with("inventory.");
     }
     template
+}
+
+fn is_injected_document(doc: &Document) -> bool {
+    is_injected_path_language(&doc.path, &doc.language)
 }
 
 fn underlying_language(path: &str, text: &str) -> Option<String> {
@@ -2996,7 +3000,10 @@ impl openidea_plugin::execution::RunAnything for AnsiblePlugin {
 impl SyntaxDecorations for AnsiblePlugin {
     fn syntax_decorations(&mut self, request: &SyntaxDecorationRequest) -> Vec<SyntaxMark> {
         let doc = &request.document;
-        if is_vault_language(&doc.language) || !relevant_language(&doc.language) {
+        if is_vault_language(&doc.language)
+            || !relevant_language(&doc.language)
+            || is_injected_path_language(&doc.path, &doc.language)
+        {
             return Vec::new();
         }
         let Some(project) = host::project_of(&doc.path) else {
@@ -3501,6 +3508,30 @@ mod tests {
         };
         assert!(
             HoverProvider::hover(&mut plugin, &injected_yaml, Position::new(0, 3)).is_none()
+        );
+    }
+
+    #[test]
+    fn syntax_decorations_ignore_injected_virtual_documents() {
+        let mock = MockHost::install();
+        mock.add_project("/p");
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/templates/site.yml.j2", "- copy:\n    dest: /tmp/x\n");
+        let mut plugin = AnsiblePlugin::default();
+        let request = |language: &str| SyntaxDecorationRequest {
+            document: openidea_plugin::syntax_decorations::SyntaxDocument {
+                path: "/p/templates/site.yml.j2".into(),
+                language: language.into(),
+                version: 1,
+            },
+            ranges: Vec::new(),
+            nodes: Vec::new(),
+        };
+        assert!(
+            SyntaxDecorations::syntax_decorations(&mut plugin, &request("yaml")).is_empty()
+        );
+        assert!(
+            !SyntaxDecorations::syntax_decorations(&mut plugin, &request("jinja")).is_empty()
         );
     }
 
