@@ -800,7 +800,10 @@ fn underlying_language(path: &str, text: &str) -> Option<String> {
     let known = match extension {
         "yml" | "yaml" => Some("yaml"),
         "json" => Some("json"),
-        "ini" | "cfg" => Some("ini"),
+        "ini" | "cfg" | "conf" => Some("ini"),
+        // systemd unit, drop-in and networkd files are INI-like too.
+        "service" | "socket" | "timer" | "mount" | "automount" | "swap" | "path"
+        | "slice" | "target" | "device" | "scope" | "network" | "link" | "netdev" => Some("ini"),
         "xml" => Some("xml"),
         "html" | "htm" => Some("html"),
         "md" => Some("markdown"),
@@ -810,15 +813,34 @@ fn underlying_language(path: &str, text: &str) -> Option<String> {
     if let Some(language) = known {
         return Some(language.to_string());
     }
-    // Templates without a telling suffix: guess YAML when the static text looks like YAML.
+    // Templates without a telling suffix: guess YAML only when a static line
+    // actually looks like a YAML mapping (`key: value`), not like `key=value`
+    // or a URL (`https://…`).
     let outside = jinja::outside(text, &jinja::spans(text));
     let looks_yaml = outside.iter().any(|(start, end)| {
         text[*start..*end].lines().any(|line| {
             let trimmed = line.trim_start();
-            !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && trimmed.contains(':')
-                && !trimmed.starts_with("{{")
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('[')
+                || trimmed.starts_with("{{")
+                || trimmed.starts_with("{%")
+                || trimmed.starts_with("{#")
+            {
+                return false;
+            }
+            let Some((key, rest)) = trimmed.split_once(':') else {
+                return false;
+            };
+            let key = key.trim();
+            !key.is_empty()
+                && !key.contains('=')
+                && !key.contains('"')
+                && !key.contains('\'')
+                && (rest.is_empty()
+                    || rest.starts_with(' ')
+                    || rest.starts_with('\t')
+                    || rest.starts_with('#'))
         })
     });
     if looks_yaml {
@@ -4447,6 +4469,24 @@ mod tests {
         };
         let injections = Injections::injections(&mut plugin, &doc);
         assert!(injections.iter().any(|i| i.language == "yaml"));
+
+        let doc = Document {
+            path: "/p/templates/etc_systemd_system_app.service.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: "[Unit]\nDescription=App {{ version }}\nDocumentation=https://example.test/\nAfter=network.target\n".into(),
+        };
+        let injections = Injections::injections(&mut plugin, &doc);
+        assert!(injections.iter().all(|i| i.language == "ini"));
+        assert!(!injections.is_empty());
+
+        let doc = Document {
+            path: "/p/templates/unknown.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: "[Unit]\nDescription=App {{ version }}\nDocumentation=https://example.test/\n".into(),
+        };
+        assert!(Injections::injections(&mut plugin, &doc).is_empty());
     }
 
     #[test]
