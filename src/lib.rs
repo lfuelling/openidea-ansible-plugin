@@ -800,14 +800,23 @@ fn underlying_language(path: &str, text: &str) -> Option<String> {
     let known = match extension {
         "yml" | "yaml" => Some("yaml"),
         "json" => Some("json"),
-        "ini" | "cfg" | "conf" => Some("ini"),
+        "ini" | "cfg" | "conf" | "cnf" | "inf" | "reg" | "url" | "desktop" => Some("ini"),
         // systemd unit, drop-in and networkd files are INI-like too.
         "service" | "socket" | "timer" | "mount" | "automount" | "swap" | "path"
         | "slice" | "target" | "device" | "scope" | "network" | "link" | "netdev" => Some("ini"),
+        // deb822 (.sources) and Java-style property files use key: value / key=value.
+        "sources" | "properties" | "prefs" => Some("properties"),
+        "toml" => Some("toml"),
+        "env" => Some("dotenv"),
+        "sh" | "bash" | "zsh" | "ksh" | "ash" | "dash" | "bats" | "command" => {
+            Some("shellscript")
+        }
+        "ps1" | "psm1" | "psd1" | "pssc" | "psrc" => Some("powershell"),
+        "sql" | "ddl" | "dml" | "psql" | "pgsql" | "mysql" => Some("sql"),
         "xml" => Some("xml"),
         "html" | "htm" => Some("html"),
-        "md" => Some("markdown"),
-        "py" => Some("python"),
+        "md" | "markdown" => Some("markdown"),
+        "py" | "pyi" | "pyw" => Some("python"),
         _ => None,
     };
     if let Some(language) = known {
@@ -4487,6 +4496,16 @@ mod tests {
             text: "[Unit]\nDescription=App {{ version }}\nDocumentation=https://example.test/\n".into(),
         };
         assert!(Injections::injections(&mut plugin, &doc).is_empty());
+
+        let doc = Document {
+            path: "/p/templates/etc_apt_sources-list.d_docker.sources.j2".into(),
+            language: "jinja".into(),
+            version: 1,
+            text: "Types: deb\nURIs: {{ docker_repo_url }}\nSuites: stable\n".into(),
+        };
+        let injections = Injections::injections(&mut plugin, &doc);
+        assert!(injections.iter().all(|i| i.language == "properties"));
+        assert!(!injections.is_empty());
     }
 
     #[test]
